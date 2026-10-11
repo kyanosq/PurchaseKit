@@ -60,6 +60,8 @@ public final class StoreKitManager {
     public private(set) var subscriptionGroupStatus: RenewalState = .expired
     public private(set) var activeTransaction: Transaction?
     public private(set) var eligiblePromotionalOffers: [Product.SubscriptionOffer] = []
+    /// 当前用户符合资格的 App Store Win-Back 优惠 ID，来自已验证的续订信息（iOS 18 起；更早系统恒为空）。
+    public private(set) var eligibleWinBackOfferIDs: [String] = []
     
     // MARK: - Private Properties
     
@@ -501,6 +503,14 @@ public final class StoreKitManager {
                 if case .verified = $0.transaction, case .verified = $0.renewalInfo { return true }
                 return false
             }
+            if #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) {
+                var winBackIDs: [String] = []
+                for status in verifiedStatuses {
+                    guard case .verified(let info) = status.renewalInfo else { continue }
+                    for id in info.eligibleWinBackOfferIDs where !winBackIDs.contains(id) { winBackIDs.append(id) }
+                }
+                self.eligibleWinBackOfferIDs = winBackIDs
+            }
             guard !verifiedStatuses.isEmpty else { return }
             let prioritized = verifiedStatuses.max { lhs, rhs in
                 renewalStatePriority(mapRenewalState(lhs.state)) < renewalStatePriority(mapRenewalState(rhs.state))
@@ -778,6 +788,39 @@ public final class StoreKitManager {
         let purchaseOptions = try await purchaseOptions(for: product, type: type, offer: offerOverride ?? currentOffer)
         let result: Product.PurchaseResult
         result = try await storeKitService.purchase(product, options: purchaseOptions)
+        try await handlePurchaseResult(result)
+    }
+
+    /// 已加载商品里、当前用户符合资格的 Win-Back 优惠，按 StoreKit 给出资格的顺序。
+    @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
+    public var eligibleWinBackOffers: [AppStoreWinBackOffer] {
+        var offers: [AppStoreWinBackOffer] = []
+        for type in SubscriptionType.allCases {
+            guard let id = try? catalogProductID(for: type),
+                  let subscription = products.first(where: { $0.id == id })?.subscription else { continue }
+            for offer in subscription.winBackOffers {
+                guard let offerID = offer.id, eligibleWinBackOfferIDs.contains(offerID) else { continue }
+                offers.append(AppStoreWinBackOffer(
+                    id: offerID, subscriptionType: type, displayPrice: offer.displayPrice,
+                    price: offer.price, period: OfferPeriod(offer.period), periodCount: max(1, offer.periodCount)
+                ))
+            }
+        }
+        return offers.sorted {
+            (eligibleWinBackOfferIDs.firstIndex(of: $0.id) ?? .max) < (eligibleWinBackOfferIDs.firstIndex(of: $1.id) ?? .max)
+        }
+    }
+
+    /// 以 Win-Back 优惠购买。资格已失效或商品上找不到这条优惠时抛 `.offerNotAvailable`，绝不退回原价购买。
+    @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
+    public func purchaseWinBack(_ offer: AppStoreWinBackOffer) async throws {
+        clearLoginCooldown()
+        guard eligibleWinBackOfferIDs.contains(offer.id) else { throw StoreError.offerNotAvailable }
+        let product = try await fetchProduct(for: offer.subscriptionType)
+        guard let storeOffer = product.subscription?.winBackOffers.first(where: { $0.id == offer.id }) else {
+            throw StoreError.offerNotAvailable
+        }
+        let result = try await storeKitService.purchase(product, options: [.winBackOffer(storeOffer)])
         try await handlePurchaseResult(result)
     }
 

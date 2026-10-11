@@ -75,6 +75,23 @@ public enum PromotionalOffer: Sendable, Equatable {
     }
 }
 
+/// App Store Connect 里配置的 Win-Back 优惠（iOS 18 起）。
+///
+/// 与 `PromotionalOffer.winBack` 不是一回事：那个是需要服务器签名的促销优惠，没有签名者时永远不出现；
+/// 这个由 StoreKit 续订信息给出资格（`eligibleWinBackOfferIDs`），购买时不需要签名。
+/// 只保留结构化数据，展示文案由宿主负责。
+@available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
+public struct AppStoreWinBackOffer: Sendable, Equatable {
+    public let id: String
+    public let subscriptionType: SubscriptionType
+    /// StoreKit 本地化好的优惠价，按 `period` 计。
+    public let displayPrice: String
+    public let price: Decimal
+    public let period: OfferPeriod
+    /// 优惠价持续几个 `period`。
+    public let periodCount: Int
+}
+
 /// 优惠码。保留 code、折扣、类型与合作伙伴，不再生成展示标题。
 public struct OfferCode: Sendable, Equatable {
     public let code: String
@@ -115,7 +132,7 @@ public enum UserOfferEligibility {
 // MARK: - 优惠策略（从 StoreKit 商品查询结构化数据）
 
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
-private extension OfferPeriod {
+extension OfferPeriod {
     /// 把 StoreKit 的订阅周期映射为 UI 无关的 OfferPeriod，保留 value 与 unit。
     init(_ period: Product.SubscriptionPeriod) {
         let unit: OfferPeriod.Unit

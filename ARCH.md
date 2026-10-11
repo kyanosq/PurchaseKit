@@ -109,6 +109,14 @@ PurchaseCatalog ──▶ StoreKitManager ◀── StoreKitServiceProtocol ◀�
   `guard let signer = promotionalOfferSigner else { throw StoreError.offerNotAvailable }` 开头，fail closed。
 - Offer code 通过专用 StoreKit sheet 兑换，不并入购买 options。
 
+## App Store Win-Back 优惠规则（iOS 18 起）
+
+与上面的签名促销是两条路：资格来自已验证续订信息的 `eligibleWinBackOfferIDs`，购买时不需要签名。
+
+- `eligibleWinBackOffers` 只返回已加载商品上、资格内的优惠，结构化字段，不产出展示文案。
+- `purchaseWinBack(_:)` 只带 `.winBackOffer` 选项；资格不在或商品上找不到这条优惠时抛 `.offerNotAvailable`，
+  **绝不**退回原价购买。
+
 ## 价格安全规则
 
 - `formatDiscountPercentage`、`yearlySavingsPercentage`、`yearlySavingsAmount`、

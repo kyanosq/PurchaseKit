@@ -3,6 +3,14 @@
 遵循 [Semantic Versioning](https://semver.org/)。版本策略见 [DELIVERY.md](DELIVERY.md)：
 `0.x.y` 期间，任何公共 API、**行为**或持久化键的破坏性变更都提升 minor 版本。
 
+## 0.4.0（2026-10-11）
+
+- 新增 App Store Win-Back 优惠（iOS 18 起，无需服务器签名）：`eligibleWinBackOfferIDs` 从已验证续订信息读资格，
+  `eligibleWinBackOffers` 给出资格内的结构化优惠（`AppStoreWinBackOffer`），`purchaseWinBack(_:)` 以该优惠购买，
+  资格失效或找不到优惠时抛 `.offerNotAvailable`，不退回原价。只有新增 API，现有行为不变。
+- 与已有的签名促销 `PromotionalOffer.winBack` 无关：那条仍需 `PromotionalOfferSigning`。
+- 消费者验证：待 ShiftAlarm 接入召回付费墙后补；本包单元测试（`swift test`）191 条无失败，18 条集成测试因无宿主 App 按既有判据跳过。
+
 ## 0.3.0（2026-10-03）
 
 - 购买成功回调与交易监听直接交付已验证权益：缓存可回读、可观察授权已发布之后才 finish；未验证/未知商品/缓存失败保留重投。
