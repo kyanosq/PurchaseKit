@@ -45,6 +45,9 @@ jobs:
             -only-testing:PurchaseKitTests/EntitlementStateResolverTests \
             -only-testing:PurchaseKitTests/EntitlementVerificationTests \
             -only-testing:PurchaseKitTests/StoreKitManagerRestorePurchasesTests \
+            -only-testing:PurchaseKitTests/ForegroundEntitlementRefreshTests \
+            -only-testing:PurchaseKitTests/FormalVerificationRegressionTests \
+            -only-testing:PurchaseKitTests/WinBackOfferTests \
             -only-testing:PurchaseKitTests/InAppPurchaseModelsTests \
             -only-testing:PurchaseKitTests/PromotionalOfferTests \
             -only-testing:PurchaseKitTests/PublicAPITests \

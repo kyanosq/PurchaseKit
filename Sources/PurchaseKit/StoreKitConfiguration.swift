@@ -2,8 +2,11 @@ import Foundation
 
 // MARK: - StoreKit Configuration
 
-public struct StoreKitConfiguration {
+public struct StoreKitConfiguration: Sendable {
     // MARK: - Offline Protection Settings
+
+    /// 配置命名空间（供内部耐久层派生隔离键）
+    let namespace: String
 
     /// 离线宽限期（7天）
     public let maxOfflineGracePeriod: TimeInterval
@@ -25,6 +28,45 @@ public struct StoreKitConfiguration {
 
     /// 终身买断权益键（非过期权益的持久标记）
     public let lifetimeEntitlementKey: String
+
+    /// 已验证撤销交易 ID 持久化键（防止重启后重放旧正载荷或迟到旧退款误删新复购）
+    let revokedTransactionIDsKey: String
+
+    /// 已验证撤销交易元数据键（含 productID / signedDate，支持旧版缓存升级半写入恢复与防迟到完整快照解除墓碑）
+    let revokedTransactionMetaKey: String
+
+    /// 最近一次已验证活跃交易元数据键（重启后仍可对比旧交易版本）
+    let activeTransactionVersionsKey: String
+
+    /// 命名空间级完整权威快照版本号键（跨同命名空间 manager 收敛已排除来源，R5 P0-1）
+    let snapshotEpochKey: String
+
+    /// 命名空间级单调变更版本号键（涵盖完整快照、增量交付与重置，永不归零，R6 P0-1 / P0-2）
+    let namespaceVersionKey: String
+
+    /// 已观察/已验证的账单宽限截止时间键（含已过期截止时间，防止后续完整快照重新激活过期宽限，R5 P1-5）
+    let knownGraceDeadlinesKey: String
+
+    /// 单键原子权益账本（将完整快照版本、购买集合、终身决定、活跃来源、撤销元数据与宽限截止时间单键原子落盘，R5 P0-2 / P0-3）
+    let entitlementLedgerKey: String
+
+    /// 按交易链保存的最新已确认负版本水位线键（防止旧正交易在同链更新退款/升级后重放复活，R8 P0-2）
+    let chainNegativeWatermarksKey: String
+
+    /// 已被更新完整正快照合法解除的撤销交易 ID 及解除签名时间键（跨实例同步解除旧墓碑，R8 P1-1）
+    let revokedReversalsKey: String
+
+    /// 已被升级淘汰的交易 ID 独立持久键（不随同链退款解除而抹除，R11 P0-2）
+    let upgradedTransactionIDsKey: String
+
+    /// 显式完整重置代次键（仅由 clearAllCache / advanceEpochsForReset 单调递增，避免普通提交版本滞后被误判为重置，R11 P0-5）
+    let resetGenerationKey: String
+
+    /// 旧键一次性迁移完成标记键（防止 clearAllCache 后再次导入旧键）
+    let legacyMigrationCompletedKey: String
+
+    /// 已逐键处理过的旧键集合（即便某一旧键迁移写入失败，已处理旧键在清理后也不会回流）
+    let migratedLegacyKeysKey: String
 
     // MARK: - Login Protection Settings
 
@@ -82,6 +124,7 @@ public struct StoreKitConfiguration {
     ) {
         let namespace = namespace.trimmingCharacters(in: .whitespacesAndNewlines)
         precondition(!namespace.isEmpty, "StoreKitConfiguration namespace must not be empty")
+        self.namespace = namespace
         self.maxOfflineGracePeriod = Self.sanitizeNonNegative(maxOfflineGracePeriod)
         self.lastValidationKey = namespace + ".lastSuccessfulValidation"
         self.lastValidPurchasesKey = namespace + ".lastValidPurchases"
@@ -89,6 +132,19 @@ public struct StoreKitConfiguration {
         self.cachedUserStatusKey = namespace + ".cachedUserStatus"
         self.subscriptionHistoryKey = namespace + ".subscriptionHistory"
         self.lifetimeEntitlementKey = namespace + ".lifetimeEntitlement"
+        self.revokedTransactionIDsKey = namespace + ".revokedTransactionIDs"
+        self.revokedTransactionMetaKey = namespace + ".revokedTransactionMeta"
+        self.activeTransactionVersionsKey = namespace + ".activeTransactionVersions"
+        self.snapshotEpochKey = namespace + ".snapshotEpoch"
+        self.namespaceVersionKey = namespace + ".namespaceVersion"
+        self.knownGraceDeadlinesKey = namespace + ".knownGraceDeadlines"
+        self.entitlementLedgerKey = namespace + ".entitlementLedger"
+        self.chainNegativeWatermarksKey = namespace + ".chainNegativeWatermarks"
+        self.revokedReversalsKey = namespace + ".revokedReversals"
+        self.upgradedTransactionIDsKey = namespace + ".upgradedTransactionIDs"
+        self.resetGenerationKey = namespace + ".resetGeneration"
+        self.legacyMigrationCompletedKey = namespace + ".legacyMigrationCompleted"
+        self.migratedLegacyKeysKey = namespace + ".migratedLegacyKeys"
         self.loginCooldownPeriod = Self.sanitizeNonNegative(loginCooldownPeriod)
         self.lastLoginRejectionKey = namespace + ".lastLoginRejection"
         self.foregroundCheckInterval = Self.sanitizeNonNegative(foregroundCheckInterval)

@@ -45,7 +45,7 @@ public enum LifetimePurchase: CaseIterable, Sendable {
 
 // MARK: - 优惠（保留 ID、原始价格、折扣数据、周期与资格；不含宿主文案）
 
-public enum OfferType {
+public enum OfferType: Sendable {
     case introductory(IntroductoryOffer)
     case promotional(PromotionalOffer)
     case offerCode(OfferCode)
@@ -115,7 +115,7 @@ public struct OfferCode: Sendable, Equatable {
 
 // MARK: - 用户购买状态和优惠资格
 
-public enum UserSubscriptionStatus {
+public enum UserSubscriptionStatus: Sendable {
     case newUser
     case activeSubscriber
     case expiredSubscriber
@@ -123,7 +123,7 @@ public enum UserSubscriptionStatus {
     case trialUser
 }
 
-public enum UserOfferEligibility {
+public enum UserOfferEligibility: Sendable {
     case eligible(OfferType)
     case ineligible
     case unknown
@@ -150,7 +150,7 @@ extension OfferPeriod {
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
 public struct OfferStrategy {
     @MainActor public static func newUserFreeTrial(from storeManager: StoreKitManager) -> IntroductoryOffer? {
-        for product in storeManager.products {
+        for product in storeManager.products where storeManager.eligibleIntroductoryOfferProductIDs.contains(product.id) {
             if let subscription = product.subscription,
                let introOffer = subscription.introductoryOffer,
                case .freeTrial = introOffer.paymentMode {
@@ -162,6 +162,7 @@ public struct OfferStrategy {
 
     @MainActor public static func newUserFirstMonth(from storeManager: StoreKitManager) -> IntroductoryOffer? {
         guard let monthlyProduct = storeManager.product(for: .monthly),
+              storeManager.eligibleIntroductoryOfferProductIDs.contains(monthlyProduct.id),
               let subscription = monthlyProduct.subscription,
               let introOffer = subscription.introductoryOffer,
               case .payAsYouGo = introOffer.paymentMode else {
@@ -172,6 +173,7 @@ public struct OfferStrategy {
 
     @MainActor public static func seasonalDiscount(from storeManager: StoreKitManager) -> IntroductoryOffer? {
         guard let yearlyProduct = storeManager.product(for: .yearly),
+              storeManager.eligibleIntroductoryOfferProductIDs.contains(yearlyProduct.id),
               let subscription = yearlyProduct.subscription,
               let introOffer = subscription.introductoryOffer,
               case .payUpFront = introOffer.paymentMode else {
@@ -183,8 +185,8 @@ public struct OfferStrategy {
     @MainActor public static func winBackOffer(from storeManager: StoreKitManager) -> PromotionalOffer? {
         for offer in storeManager.eligiblePromotionalOffers {
             if offer.type == .promotional {
-                let duration = offer.period.value
-                if duration >= 1 && duration <= 6, let id = offer.id {
+                let totalMonths = normalizedMonths(for: offer.period, periodCount: offer.periodCount)
+                if totalMonths >= 1 && totalMonths <= 6, let id = offer.id {
                     let discount = calculateDiscountPercentage(from: offer, storeManager: storeManager)
                     return .winBack(id: id, discountPercentage: discount, period: OfferPeriod(offer.period))
                 }
@@ -196,8 +198,8 @@ public struct OfferStrategy {
     @MainActor public static func retentionOffer(from storeManager: StoreKitManager) -> PromotionalOffer? {
         for offer in storeManager.eligiblePromotionalOffers {
             if offer.type == .promotional {
-                let duration = offer.period.value
-                if duration >= 6 && duration <= 12, let id = offer.id {
+                let totalMonths = normalizedMonths(for: offer.period, periodCount: offer.periodCount)
+                if totalMonths >= 6 && totalMonths <= 12, let id = offer.id {
                     let discount = calculateDiscountPercentage(from: offer, storeManager: storeManager)
                     return .retention(id: id, discountPercentage: discount, period: OfferPeriod(offer.period))
                 }
@@ -206,19 +208,107 @@ public struct OfferStrategy {
         return nil
     }
 
+    /// 将不同计费周期统一归一化为等效月数，避免 1 年与 1 个月得出相同数值（R11 P2-5）。
+    internal static func normalizedMonths(for period: Product.SubscriptionPeriod, periodCount: Int) -> Decimal {
+        let count = Decimal(max(1, period.value)) * Decimal(max(1, periodCount))
+        switch period.unit {
+        case .year: return count * 12
+        case .month: return count
+        case .week: return count / 4
+        case .day: return count / 30
+        @unknown default: return 0
+        }
+    }
+
     @MainActor private static func calculateDiscountPercentage(from offer: Product.SubscriptionOffer, storeManager: StoreKitManager) -> Int {
         guard let originalProduct = storeManager.products.first(where: { product in
             product.subscription?.promotionalOffers.contains { $0.id == offer.id } ?? false
-        }) else {
+        }), let basePeriod = originalProduct.subscription?.subscriptionPeriod else {
             return 0
         }
-        let originalPrice = originalProduct.price
-        let offerPriceDecimal = offer.price
-        guard originalPrice > 0, offerPriceDecimal < originalPrice else {
+        return computeDiscountPercentage(
+            originalPrice: originalProduct.price,
+            basePeriod: OfferPeriod(basePeriod),
+            offerPrice: offer.price,
+            offerPeriod: OfferPeriod(offer.period),
+            periodCount: offer.periodCount,
+            paymentMode: offer.paymentMode
+        )
+    }
+
+    /// 按等时长基准计算折扣百分比：同类日历周期（月与年、日与周）采用精确比例换算，跨类周期回退近似天数（R11 P2-5）。
+    internal static func computeDiscountPercentage(
+        originalPrice: Decimal,
+        basePeriod: OfferPeriod,
+        offerPrice: Decimal,
+        offerPeriod: OfferPeriod,
+        periodCount: Int,
+        paymentMode: Product.SubscriptionOffer.PaymentMode
+    ) -> Int {
+        guard originalPrice > 0, offerPrice >= 0 else {
             return 0
         }
-        let discountDecimal = (originalPrice - offerPriceDecimal) / originalPrice * 100
-        return max(0, min(99, Int(truncating: discountDecimal as NSDecimalNumber)))
+        let ratio = durationRatio(offerPeriod: offerPeriod, basePeriod: basePeriod)
+        guard ratio > 0 else { return 0 }
+
+        let normalizedOriginal: Decimal
+        let normalizedOffer: Decimal
+        switch paymentMode {
+        case .freeTrial:
+            return 100
+        case .payUpFront:
+            normalizedOriginal = originalPrice * ratio * Decimal(max(1, periodCount))
+            normalizedOffer = offerPrice
+        case .payAsYouGo:
+            normalizedOriginal = originalPrice * ratio
+            normalizedOffer = offerPrice
+        default:
+            normalizedOriginal = originalPrice
+            normalizedOffer = offerPrice
+        }
+
+        guard normalizedOriginal > 0, normalizedOffer < normalizedOriginal else {
+            return 0
+        }
+        if normalizedOffer == 0 {
+            return 100
+        }
+        let discountDecimal = (normalizedOriginal - normalizedOffer) / normalizedOriginal * 100
+        var rounded = Decimal()
+        var mutableDiscount = discountDecimal
+        NSDecimalRound(&rounded, &mutableDiscount, 0, .plain)
+        return max(0, min(100, Int(truncating: rounded as NSDecimalNumber)))
+    }
+
+    private static func durationRatio(offerPeriod: OfferPeriod, basePeriod: OfferPeriod) -> Decimal {
+        let offerCount = Decimal(max(1, offerPeriod.value))
+        let baseCount = Decimal(max(1, basePeriod.value))
+        // 同类日历周期（月与年，或日与周）精确换算，例如 6 个月对比 1 年为 0.5（R11 P2-5）。
+        switch (offerPeriod.unit, basePeriod.unit) {
+        case (.month, .month): return offerCount / baseCount
+        case (.year, .year): return offerCount / baseCount
+        case (.month, .year): return offerCount / (baseCount * 12)
+        case (.year, .month): return (offerCount * 12) / baseCount
+        case (.day, .day): return offerCount / baseCount
+        case (.week, .week): return offerCount / baseCount
+        case (.day, .week): return offerCount / (baseCount * 7)
+        case (.week, .day): return (offerCount * 7) / baseCount
+        default:
+            let baseDays = approximateDays(for: basePeriod)
+            let offerDays = approximateDays(for: offerPeriod)
+            guard baseDays > 0, offerDays > 0 else { return 0 }
+            return offerDays / baseDays
+        }
+    }
+
+    private static func approximateDays(for period: OfferPeriod) -> Decimal {
+        let count = Decimal(max(1, period.value))
+        switch period.unit {
+        case .day: return count
+        case .week: return count * 7
+        case .month: return count * 30
+        case .year: return count * 365
+        }
     }
 
     @MainActor public static func createOfferCode(code: String, discount: Int, type: OfferCode.OfferCodeType, partner: String?) -> OfferCode {

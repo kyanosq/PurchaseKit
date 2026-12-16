@@ -33,15 +33,23 @@ public struct PurchaseCatalog: Sendable {
     }
 
     public func lifetimeProductIDs() -> [String] {
-        Array(lifetimeIDs.values)
+        let subscriptionSet = Set(subscriptionIDs.values)
+        return lifetimeIDs.values.filter { !$0.isEmpty && !subscriptionSet.contains($0) }
     }
 
     public func availableSubscriptions(in productIDs: Set<String>) throws -> [SubscriptionType] {
-        try SubscriptionType.allCases.filter { productIDs.contains(try productID(for: $0)) }
+        try SubscriptionType.allCases.filter {
+            let id = try productID(for: $0)
+            return !id.isEmpty && productIDs.contains(id)
+        }
     }
 
     public func availableLifetimePurchases(in productIDs: Set<String>) throws -> [LifetimePurchase] {
-        try LifetimePurchase.allCases.filter { productIDs.contains(try productID(for: $0)) }
+        let subscriptionSet = Set(subscriptionIDs.values)
+        return try LifetimePurchase.allCases.filter {
+            let id = try productID(for: $0)
+            return !id.isEmpty && !subscriptionSet.contains(id) && productIDs.contains(id)
+        }
     }
 }
 

@@ -6,6 +6,7 @@ import StoreKitTest
 /// StoreKit 测试辅助类
 /// 用于配置和管理 StoreKit 测试会话
 @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
+@MainActor
 final class StoreKitTestHelper {
 
     // MARK: - Singleton
@@ -116,7 +117,9 @@ final class StoreKitTestHelper {
                 .monthly: "com.test.subscription.monthly",
                 .yearly: "com.test.subscription.yearly"
             ],
-            lifetimeIDs: [:]
+            lifetimeIDs: [
+                .lifetime: TestProductID.lifetime
+            ]
         )
     }
 

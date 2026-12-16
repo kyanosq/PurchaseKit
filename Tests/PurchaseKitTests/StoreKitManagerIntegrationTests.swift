@@ -6,6 +6,7 @@ import StoreKitTest
 /// StoreKitManager 集成测试
 /// 使用 StoreKit Testing 框架进行真实的购买流程测试
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
+@MainActor
 final class StoreKitManagerIntegrationTests: XCTestCase {
     
     var manager: StoreKitManager!
@@ -25,12 +26,10 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         let catalog = StoreKitTestHelper.createTestCatalog()
         let config = StoreKitTestHelper.createTestConfig()
         
-        await MainActor.run {
-            manager = StoreKitManager(
-                catalog: catalog,
-                config: config
-            )
-        }
+        manager = StoreKitManager(
+            catalog: catalog,
+            config: config
+        )
         
         // 等待初始化完成
         try await StoreKitTestHelper.wait(200)
@@ -81,9 +80,7 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         // 清除交易记录
         testHelper.clearTransactions()
         
-        await MainActor.run {
-            manager = nil
-        }
+        manager = nil
         
         try await super.tearDown()
     }
@@ -95,7 +92,7 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(300)
         
         // Then: 验证产品已加载
-        let products = await manager.products
+        let products = manager.products
         XCTAssertFalse(products.isEmpty, "应该加载到产品")
         XCTAssertTrue(products.count >= 2, "应该至少有2个产品")
         
@@ -115,7 +112,7 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         // When: 获取产品详情
         try await StoreKitTestHelper.wait(300)
         
-        let products = await manager.products
+        let products = manager.products
         guard let monthlyProduct = products.first(where: {
             $0.id == StoreKitTestHelper.TestProductID.monthlySubscription
         }) else {
@@ -149,13 +146,13 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         // Then: 验证购买成功
         try await StoreKitTestHelper.wait(200)
         
-        let purchasedIDs = await manager.purchasedProductIDs
+        let purchasedIDs = manager.purchasedProductIDs
         XCTAssertTrue(
             purchasedIDs.contains(StoreKitTestHelper.TestProductID.monthlySubscription),
             "购买后应该包含该产品 ID"
         )
         
-        let userStatus = await manager.userStatus
+        let userStatus = manager.userStatus
         XCTAssertTrue(
             userStatus == .activeSubscriber || userStatus == .trialUser,
             "用户状态应该是活跃订阅或试用"
@@ -166,7 +163,7 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(300)
 
         let monthlyID = StoreKitTestHelper.TestProductID.monthlySubscription
-        let eligibleBeforePurchase = await manager.eligibleIntroductoryOfferProductIDs
+        let eligibleBeforePurchase = manager.eligibleIntroductoryOfferProductIDs
         XCTAssertTrue(
             eligibleBeforePurchase.contains(monthlyID),
             "购买前，月付产品应保留介绍性优惠资格"
@@ -175,7 +172,7 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await manager.purchaseSubscription(.monthly)
         try await StoreKitTestHelper.wait(200)
 
-        let eligibleAfterPurchase = await manager.eligibleIntroductoryOfferProductIDs
+        let eligibleAfterPurchase = manager.eligibleIntroductoryOfferProductIDs
         XCTAssertFalse(
             eligibleAfterPurchase.contains(monthlyID),
             "购买后，应清除同订阅组的介绍性优惠资格，避免继续显示试用文案"
@@ -192,13 +189,13 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         // Then: 验证购买成功
         try await StoreKitTestHelper.wait(200)
         
-        let purchasedIDs = await manager.purchasedProductIDs
+        let purchasedIDs = manager.purchasedProductIDs
         XCTAssertTrue(
             purchasedIDs.contains(StoreKitTestHelper.TestProductID.lifetime),
             "购买后应该包含终身版产品 ID"
         )
         
-        let canAccess = await manager.canAccessProFeatures()
+        let canAccess = manager.canAccessProFeatures()
         XCTAssertTrue(canAccess, "购买终身版后应该能访问 Pro 功能")
     }
     
@@ -210,26 +207,39 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await manager.purchaseSubscription(.monthly)
         try await StoreKitTestHelper.wait(200)
         
-        // 清除本地状态（模拟重装应用）
-        testHelper.clearTransactions()
+        // 清除本地缓存（模拟重装应用），保留 StoreKit 服务端/测试会话内的交易以便恢复；
+        // 使用 storeKitInitDelay=3600 隔离启动静默扫描，确保恢复结果确实来自显式 restorePurchases()（R11 P2-4）。
+        manager.clearOfflineCache()
         
         // 重新创建 manager
         let catalog = StoreKitTestHelper.createTestCatalog()
-        let config = StoreKitTestHelper.createTestConfig()
+        let config = StoreKitConfiguration(
+            namespace: "test.restore." + UUID().uuidString,
+            maxOfflineGracePeriod: 3600,
+            loginCooldownPeriod: 60,
+            foregroundCheckInterval: 0,
+            startupValidationInterval: 3600,
+            refundCheckDelay: 3600,
+            foregroundRefundCheckInterval: 0,
+            proAccessCacheInterval: 0,
+            storeKitInitDelay: 3600
+        )
         
-        await MainActor.run {
-            manager = StoreKitManager(catalog: catalog, config: config)
-        }
+        manager = StoreKitManager(catalog: catalog, config: config)
+        XCTAssertTrue(manager.purchasedProductIDs.isEmpty, "显式恢复前新建 manager 不应已有本地购买记录（R11 P2-4）")
+        XCTAssertEqual(manager.proAccessState(), .none)
         
         // When: 恢复购买
         try await manager.restorePurchases()
         try await StoreKitTestHelper.wait(300)
         
-        // Then: 应该恢复购买记录
-        let purchasedIDs = await manager.purchasedProductIDs
-        XCTAssertFalse(purchasedIDs.isEmpty, "恢复后应该有购买记录")
+        // Then: 应该恢复准确的月订阅购买记录并授予访问权
+        let expectedMonthlyID = try catalog.productID(for: .monthly)
+        let purchasedIDs = manager.purchasedProductIDs
+        XCTAssertTrue(purchasedIDs.contains(expectedMonthlyID), "恢复后应包含月订阅产品 ID \(expectedMonthlyID)（R11 P2-4）")
+        XCTAssertTrue(manager.proAccessState().grantsAccess, "恢复后访问状态必须授予 Pro 权限（R11 P2-4）")
         
-        let userStatus = await manager.userStatus
+        let userStatus = manager.userStatus
         XCTAssertNotEqual(userStatus, .newUser, "恢复后用户状态不应该是新用户")
     }
     
@@ -242,10 +252,10 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(200)
         
         // Then: 应该没有购买记录
-        let purchasedIDs = await manager.purchasedProductIDs
+        let purchasedIDs = manager.purchasedProductIDs
         XCTAssertTrue(purchasedIDs.isEmpty, "没有购买时应该是空的")
         
-        let userStatus = await manager.userStatus
+        let userStatus = manager.userStatus
         XCTAssertEqual(userStatus, .newUser, "没有购买时应该是新用户")
     }
 
@@ -254,14 +264,14 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await manager.purchaseSubscription(.monthly)
         try await StoreKitTestHelper.wait(200)
 
-        let activeTransactionAfterPurchase = await manager.activeTransaction
+        let activeTransactionAfterPurchase = manager.activeTransaction
         XCTAssertNotNil(activeTransactionAfterPurchase, "购买订阅后应记录活跃交易")
 
         testHelper.clearTransactions()
         await manager.restoreEntitlementsSilently()
         try await StoreKitTestHelper.wait(200)
 
-        let activeTransactionAfterSilentRestore = await manager.activeTransaction
+        let activeTransactionAfterSilentRestore = manager.activeTransaction
         XCTAssertNil(
             activeTransactionAfterSilentRestore,
             "静默恢复后若已无自动续订权益，不应保留旧的 activeTransaction"
@@ -275,13 +285,13 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(300)
         
         // Then: 验证用户状态
-        let userStatus = await manager.userStatus
+        let userStatus = manager.userStatus
         XCTAssertEqual(userStatus, .newUser, "初始状态应该是新用户")
         
-        let hasValidSub = await manager.hasValidSubscription()
+        let hasValidSub = manager.hasValidSubscription()
         XCTAssertFalse(hasValidSub, "新用户没有有效订阅")
         
-        let canAccess = await manager.canAccessProFeatures()
+        let canAccess = manager.canAccessProFeatures()
         XCTAssertFalse(canAccess, "新用户无法访问 Pro 功能")
     }
     
@@ -292,16 +302,16 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(200)
         
         // Then: 验证用户状态
-        let userStatus = await manager.userStatus
+        let userStatus = manager.userStatus
         XCTAssertTrue(
             userStatus == .activeSubscriber || userStatus == .trialUser,
             "购买后应该是活跃用户或试用用户"
         )
         
-        let hasValidSub = await manager.hasValidSubscription()
+        let hasValidSub = manager.hasValidSubscription()
         XCTAssertTrue(hasValidSub, "购买后应该有有效订阅")
         
-        let canAccess = await manager.canAccessProFeatures()
+        let canAccess = manager.canAccessProFeatures()
         XCTAssertTrue(canAccess, "购买后应该能访问 Pro 功能")
     }
     
@@ -312,8 +322,8 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(300)
         
         // When: 获取格式化价格
-        let monthlyPrice = await manager.getFormattedPrice(for: .monthly)
-        let yearlyPrice = await manager.getFormattedPrice(for: .yearly)
+        let monthlyPrice = manager.getFormattedPrice(for: .monthly)
+        let yearlyPrice = manager.getFormattedPrice(for: .yearly)
         
         // Then: 验证价格格式
         XCTAssertNotNil(monthlyPrice, "月付价格不应为空")
@@ -330,8 +340,8 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(300)
         
         // When: 获取数值价格
-        let monthlyValue = await manager.getPriceValue(for: .monthly)
-        let yearlyValue = await manager.getPriceValue(for: .yearly)
+        let monthlyValue = manager.getPriceValue(for: .monthly)
+        let yearlyValue = manager.getPriceValue(for: .yearly)
         
         // Then: 验证价格数值
         XCTAssertNotNil(monthlyValue, "月付价格数值不应为空")
@@ -349,7 +359,7 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(300)
         
         // When: 计算年付节省
-        let savings = await manager.getYearlySavings()
+        let savings = manager.getYearlySavings()
         
         // Then: 验证节省计算
         XCTAssertNotNil(savings, "应该能计算节省百分比")
@@ -369,10 +379,10 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(200)
         
         // When/Then: 应该能访问 Pro 功能
-        let canAccess = await manager.canAccessProFeatures()
+        let canAccess = manager.canAccessProFeatures()
         XCTAssertTrue(canAccess, "有订阅时应该能访问 Pro 功能")
         
-        let hasValidSub = await manager.hasValidSubscription()
+        let hasValidSub = manager.hasValidSubscription()
         XCTAssertTrue(hasValidSub, "应该有有效订阅")
     }
     
@@ -383,7 +393,7 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(200)
         
         // When/Then: 应该能访问 Pro 功能
-        let canAccess = await manager.canAccessProFeatures()
+        let canAccess = manager.canAccessProFeatures()
         XCTAssertTrue(canAccess, "有终身版时应该能访问 Pro 功能")
     }
     
@@ -392,7 +402,7 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(300)
         
         // When/Then: 不应该能访问 Pro 功能
-        let canAccess = await manager.canAccessProFeatures()
+        let canAccess = manager.canAccessProFeatures()
         XCTAssertFalse(canAccess, "没有购买时不能访问 Pro 功能")
     }
     
@@ -403,8 +413,8 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(300)
 
         // When: 读取 StoreKit 结构化订阅周期（UI 无关；库不再产出本地化周期文案）。
-        let monthlyPeriod = await manager.product(for: .monthly)?.subscription?.subscriptionPeriod
-        let yearlyPeriod = await manager.product(for: .yearly)?.subscription?.subscriptionPeriod
+        let monthlyPeriod = manager.product(for: .monthly)?.subscription?.subscriptionPeriod
+        let yearlyPeriod = manager.product(for: .yearly)?.subscription?.subscriptionPeriod
 
         // Then: 验证结构化周期单位（月付为 .month，年付为 .year）。
         XCTAssertEqual(monthlyPeriod?.unit, .month, "月付订阅周期单位应为 .month")
@@ -416,8 +426,8 @@ final class StoreKitManagerIntegrationTests: XCTestCase {
         try await StoreKitTestHelper.wait(300)
 
         // When: 读取 StoreKit 结构化介绍性优惠（UI 无关；库不再产出试用文案）。
-        let monthlyIntro = await manager.product(for: .monthly)?.subscription?.introductoryOffer
-        let yearlyIntro = await manager.product(for: .yearly)?.subscription?.introductoryOffer
+        let monthlyIntro = manager.product(for: .monthly)?.subscription?.introductoryOffer
+        let yearlyIntro = manager.product(for: .yearly)?.subscription?.introductoryOffer
 
         // Then: 验证两个产品都带免费试用（paymentMode == .freeTrial）。
         XCTAssertEqual(monthlyIntro?.paymentMode, .freeTrial, "月付应带免费试用介绍性优惠")

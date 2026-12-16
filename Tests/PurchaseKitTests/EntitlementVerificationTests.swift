@@ -199,7 +199,12 @@ final class EntitlementVerificationTests: XCTestCase {
 }
 
 private final class DroppingWritesDefaults: UserDefaults, @unchecked Sendable {
-    var dropWrites = false
+    private let lock = NSLock()
+    private var _dropWrites = false
+    var dropWrites: Bool {
+        get { lock.withLock { _dropWrites } }
+        set { lock.withLock { _dropWrites = newValue } }
+    }
     override func set(_ value: Any?, forKey key: String) {
         if !dropWrites { super.set(value, forKey: key) }
     }

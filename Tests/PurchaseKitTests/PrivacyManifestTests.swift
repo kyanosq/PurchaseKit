@@ -15,7 +15,7 @@ final class PrivacyManifestTests: XCTestCase {
 
     private func repoRoot() throws -> URL {
         // Tests/PurchaseKitTests/PrivacyManifestTests.swift → repo root
-        URL(fileURLWithPath: #file)
+        URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()

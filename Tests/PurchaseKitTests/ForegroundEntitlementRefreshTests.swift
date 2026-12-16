@@ -11,6 +11,7 @@ import StoreKit
 /// 这两条测试成对：一条钉住「前台刷新不 sync」，另一条钉住「恢复购买仍然 sync」。
 /// 少了后者，把 `sync()` 从整个包里删光也能让前者变绿。
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
+@MainActor
 final class ForegroundEntitlementRefreshTests: XCTestCase {
 
     /// 直接调处理器，不发通知：观察者的注册在 `#if canImport(UIKit)` 之下，包的测试
@@ -19,10 +20,8 @@ final class ForegroundEntitlementRefreshTests: XCTestCase {
         let cache = ForegroundDuePurchaseCache()
         let service = SyncCountingStoreKitService()
 
-        let manager = await MainActor.run {
-            StoreKitManager(catalog: .stub, config: .debug,
-                            purchaseCache: cache, storeKitService: service)
-        }
+        let manager = StoreKitManager(catalog: .stub, config: .debug,
+                                      purchaseCache: cache, storeKitService: service)
 
         await manager.handleAppWillEnterForeground()
 
@@ -37,10 +36,8 @@ final class ForegroundEntitlementRefreshTests: XCTestCase {
         cache.setLastValidationTime(Date())      // 刚刚验证过
         let service = SyncCountingStoreKitService()
 
-        let manager = await MainActor.run {
-            StoreKitManager(catalog: .stub, config: .debug,
-                            purchaseCache: cache, storeKitService: service)
-        }
+        let manager = StoreKitManager(catalog: .stub, config: .debug,
+                                      purchaseCache: cache, storeKitService: service)
         let before = cache.getLastForegroundCheckTime()
 
         await manager.handleAppWillEnterForeground()
@@ -54,10 +51,8 @@ final class ForegroundEntitlementRefreshTests: XCTestCase {
         let cache = ForegroundDuePurchaseCache()
         let service = SyncCountingStoreKitService()
 
-        let manager = await MainActor.run {
-            StoreKitManager(catalog: .stub, config: .debug,
-                            purchaseCache: cache, storeKitService: service)
-        }
+        let manager = StoreKitManager(catalog: .stub, config: .debug,
+                                      purchaseCache: cache, storeKitService: service)
 
         try await manager.restorePurchases()
 
@@ -68,26 +63,29 @@ final class ForegroundEntitlementRefreshTests: XCTestCase {
 
 /// 冷启动后「该检查了」的缓存：有购买记录、无冷却、从未验证过。
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
-private final class ForegroundDuePurchaseCache: PurchaseCacheProtocol {
+private final class ForegroundDuePurchaseCache: PurchaseCacheProtocol, @unchecked Sendable {
+    private let lock = NSLock()
     private var purchases: Set<String> = ["com.js.dit.pro.yearly"]
     private var status: UserSubscriptionStatus? = .activeSubscriber
     private var validationTime: Date?          // 冷启动：从未验证
     private var loginRejectionTime: Date?
     private var foregroundCheckTime: Date?
 
-    func getLastValidPurchases() -> Set<String> { purchases }
-    func setLastValidPurchases(_ purchases: Set<String>) { self.purchases = purchases }
-    func getLastValidationTime() -> Date? { validationTime }
-    func setLastValidationTime(_ date: Date?) { validationTime = date }
-    func getCachedUserStatus() -> UserSubscriptionStatus? { status }
-    func setCachedUserStatus(_ status: UserSubscriptionStatus) { self.status = status }
-    func getLastLoginRejectionTime() -> Date? { loginRejectionTime }
-    func setLastLoginRejectionTime(_ date: Date?) { loginRejectionTime = date }
-    func getLastForegroundCheckTime() -> Date? { foregroundCheckTime }
-    func setLastForegroundCheckTime(_ date: Date?) { foregroundCheckTime = date }
+    func getLastValidPurchases() -> Set<String> { lock.withLock { purchases } }
+    func setLastValidPurchases(_ purchases: Set<String>) { lock.withLock { self.purchases = purchases } }
+    func getLastValidationTime() -> Date? { lock.withLock { validationTime } }
+    func setLastValidationTime(_ date: Date?) { lock.withLock { validationTime = date } }
+    func getCachedUserStatus() -> UserSubscriptionStatus? { lock.withLock { status } }
+    func setCachedUserStatus(_ status: UserSubscriptionStatus) { lock.withLock { self.status = status } }
+    func getLastLoginRejectionTime() -> Date? { lock.withLock { loginRejectionTime } }
+    func setLastLoginRejectionTime(_ date: Date?) { lock.withLock { loginRejectionTime = date } }
+    func getLastForegroundCheckTime() -> Date? { lock.withLock { foregroundCheckTime } }
+    func setLastForegroundCheckTime(_ date: Date?) { lock.withLock { foregroundCheckTime = date } }
     func clearAllCache() {
-        purchases = []; status = nil; validationTime = nil
-        loginRejectionTime = nil; foregroundCheckTime = nil
+        lock.withLock {
+            purchases = []; status = nil; validationTime = nil
+            loginRejectionTime = nil; foregroundCheckTime = nil
+        }
     }
     func getOfflineProtectionStatus(maxGracePeriod _: TimeInterval) -> (isProtected: Bool, remainingTime: TimeInterval?) {
         (true, nil)
@@ -96,7 +94,7 @@ private final class ForegroundDuePurchaseCache: PurchaseCacheProtocol {
     func shouldCheckOnForeground() -> Bool { true }
     func isInLoginCooldown() -> Bool { false }
     func inferUserStatusFromPurchases() -> UserSubscriptionStatus {
-        purchases.isEmpty ? .newUser : .activeSubscriber
+        lock.withLock { purchases.isEmpty ? .newUser : .activeSubscriber }
     }
 }
 

@@ -37,7 +37,7 @@ final class WinBackOfferTests: XCTestCase {
 
     /// 源码契约：Win-Back 购买只带 `.winBackOffer` 选项，商品上找不到优惠时抛错，不出现空选项的退路。
     func testWinBackPurchaseSourceNeverFallsBackToFullPrice() throws {
-        let repoRoot = URL(fileURLWithPath: #file)
+        let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let source = try String(
             contentsOf: repoRoot.appendingPathComponent("Sources/PurchaseKit/StoreKitManager.swift"),

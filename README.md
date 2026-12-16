@@ -42,7 +42,7 @@ https://github.com/kyanosq/PurchaseKit.git
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/kyanosq/PurchaseKit.git", exact: "0.4.1")
+    .package(url: "https://github.com/kyanosq/PurchaseKit.git", exact: "0.4.2")
 ]
 ```
 

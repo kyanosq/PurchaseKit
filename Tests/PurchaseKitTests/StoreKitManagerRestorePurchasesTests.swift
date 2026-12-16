@@ -577,7 +577,7 @@ private final class RestorableEvidenceProbeCache: PurchaseCacheProtocol {
 }
 
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
-private final class FailingWritePurchaseCache: PurchaseCacheProtocol {
+private final class FailingWritePurchaseCache: PurchaseCacheProtocol, @unchecked Sendable {
     func getLastValidPurchases() -> Set<String> { ["stub.stale"] }
     func setLastValidPurchases(_ purchases: Set<String>) {}
     func getLastValidationTime() -> Date? { nil }
@@ -599,29 +599,32 @@ private final class FailingWritePurchaseCache: PurchaseCacheProtocol {
 }
 
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
-private final class AlwaysCooldownPurchaseCache: PurchaseCacheProtocol {
+private final class AlwaysCooldownPurchaseCache: PurchaseCacheProtocol, @unchecked Sendable {
+    private let lock = NSLock()
     private var purchases: Set<String> = []
     private var status: UserSubscriptionStatus?
     private var validationTime: Date?
     private var loginRejectionTime: Date?
     private var foregroundCheckTime: Date?
 
-    func getLastValidPurchases() -> Set<String> { purchases }
-    func setLastValidPurchases(_ purchases: Set<String>) { self.purchases = purchases }
-    func getLastValidationTime() -> Date? { validationTime }
-    func setLastValidationTime(_ date: Date?) { validationTime = date }
-    func getCachedUserStatus() -> UserSubscriptionStatus? { status }
-    func setCachedUserStatus(_ status: UserSubscriptionStatus) { self.status = status }
-    func getLastLoginRejectionTime() -> Date? { loginRejectionTime }
-    func setLastLoginRejectionTime(_ date: Date?) { loginRejectionTime = date }
-    func getLastForegroundCheckTime() -> Date? { foregroundCheckTime }
-    func setLastForegroundCheckTime(_ date: Date?) { foregroundCheckTime = date }
+    func getLastValidPurchases() -> Set<String> { lock.withLock { purchases } }
+    func setLastValidPurchases(_ purchases: Set<String>) { lock.withLock { self.purchases = purchases } }
+    func getLastValidationTime() -> Date? { lock.withLock { validationTime } }
+    func setLastValidationTime(_ date: Date?) { lock.withLock { validationTime = date } }
+    func getCachedUserStatus() -> UserSubscriptionStatus? { lock.withLock { status } }
+    func setCachedUserStatus(_ status: UserSubscriptionStatus) { lock.withLock { self.status = status } }
+    func getLastLoginRejectionTime() -> Date? { lock.withLock { loginRejectionTime } }
+    func setLastLoginRejectionTime(_ date: Date?) { lock.withLock { loginRejectionTime = date } }
+    func getLastForegroundCheckTime() -> Date? { lock.withLock { foregroundCheckTime } }
+    func setLastForegroundCheckTime(_ date: Date?) { lock.withLock { foregroundCheckTime = date } }
     func clearAllCache() {
-        purchases = []
-        status = nil
-        validationTime = nil
-        loginRejectionTime = nil
-        foregroundCheckTime = nil
+        lock.withLock {
+            purchases = []
+            status = nil
+            validationTime = nil
+            loginRejectionTime = nil
+            foregroundCheckTime = nil
+        }
     }
     func getOfflineProtectionStatus(maxGracePeriod _: TimeInterval) -> (isProtected: Bool, remainingTime: TimeInterval?) {
         (false, nil)
@@ -630,34 +633,37 @@ private final class AlwaysCooldownPurchaseCache: PurchaseCacheProtocol {
     func shouldCheckOnForeground() -> Bool { false }
     func isInLoginCooldown() -> Bool { true }
     func inferUserStatusFromPurchases() -> UserSubscriptionStatus {
-        purchases.isEmpty ? .newUser : .activeSubscriber
+        lock.withLock { purchases.isEmpty ? .newUser : .activeSubscriber }
     }
 }
 
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
-private final class NonBlockingPurchaseCache: PurchaseCacheProtocol {
+private final class NonBlockingPurchaseCache: PurchaseCacheProtocol, @unchecked Sendable {
+    private let lock = NSLock()
     private var purchases: Set<String> = []
     private var status: UserSubscriptionStatus?
     private var validationTime: Date?
     private var loginRejectionTime: Date?
     private var foregroundCheckTime: Date?
 
-    func getLastValidPurchases() -> Set<String> { purchases }
-    func setLastValidPurchases(_ purchases: Set<String>) { self.purchases = purchases }
-    func getLastValidationTime() -> Date? { validationTime }
-    func setLastValidationTime(_ date: Date?) { validationTime = date }
-    func getCachedUserStatus() -> UserSubscriptionStatus? { status }
-    func setCachedUserStatus(_ status: UserSubscriptionStatus) { self.status = status }
-    func getLastLoginRejectionTime() -> Date? { loginRejectionTime }
-    func setLastLoginRejectionTime(_ date: Date?) { loginRejectionTime = date }
-    func getLastForegroundCheckTime() -> Date? { foregroundCheckTime }
-    func setLastForegroundCheckTime(_ date: Date?) { foregroundCheckTime = date }
+    func getLastValidPurchases() -> Set<String> { lock.withLock { purchases } }
+    func setLastValidPurchases(_ purchases: Set<String>) { lock.withLock { self.purchases = purchases } }
+    func getLastValidationTime() -> Date? { lock.withLock { validationTime } }
+    func setLastValidationTime(_ date: Date?) { lock.withLock { validationTime = date } }
+    func getCachedUserStatus() -> UserSubscriptionStatus? { lock.withLock { status } }
+    func setCachedUserStatus(_ status: UserSubscriptionStatus) { lock.withLock { self.status = status } }
+    func getLastLoginRejectionTime() -> Date? { lock.withLock { loginRejectionTime } }
+    func setLastLoginRejectionTime(_ date: Date?) { lock.withLock { loginRejectionTime = date } }
+    func getLastForegroundCheckTime() -> Date? { lock.withLock { foregroundCheckTime } }
+    func setLastForegroundCheckTime(_ date: Date?) { lock.withLock { foregroundCheckTime = date } }
     func clearAllCache() {
-        purchases = []
-        status = nil
-        validationTime = nil
-        loginRejectionTime = nil
-        foregroundCheckTime = nil
+        lock.withLock {
+            purchases = []
+            status = nil
+            validationTime = nil
+            loginRejectionTime = nil
+            foregroundCheckTime = nil
+        }
     }
     func getOfflineProtectionStatus(maxGracePeriod _: TimeInterval) -> (isProtected: Bool, remainingTime: TimeInterval?) {
         (false, nil)
@@ -666,12 +672,13 @@ private final class NonBlockingPurchaseCache: PurchaseCacheProtocol {
     func shouldCheckOnForeground() -> Bool { false }
     func isInLoginCooldown() -> Bool { false }
     func inferUserStatusFromPurchases() -> UserSubscriptionStatus {
-        purchases.isEmpty ? .newUser : .activeSubscriber
+        lock.withLock { purchases.isEmpty ? .newUser : .activeSubscriber }
     }
 }
 
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
-private final class ExpiredHistoryWithoutProtectionCache: PurchaseCacheProtocol {
+private final class ExpiredHistoryWithoutProtectionCache: PurchaseCacheProtocol, @unchecked Sendable {
+    private let lock = NSLock()
     private var purchases: Set<String> = []
     private var status: UserSubscriptionStatus? = .expiredSubscriber
     private var validationTime: Date?
@@ -683,22 +690,24 @@ private final class ExpiredHistoryWithoutProtectionCache: PurchaseCacheProtocol 
         self.loginCooldown = isInLoginCooldown
     }
 
-    func getLastValidPurchases() -> Set<String> { purchases }
-    func setLastValidPurchases(_ purchases: Set<String>) { self.purchases = purchases }
-    func getLastValidationTime() -> Date? { validationTime }
-    func setLastValidationTime(_ date: Date?) { validationTime = date }
-    func getCachedUserStatus() -> UserSubscriptionStatus? { status }
-    func setCachedUserStatus(_ status: UserSubscriptionStatus) { self.status = status }
-    func getLastLoginRejectionTime() -> Date? { loginRejectionTime }
-    func setLastLoginRejectionTime(_ date: Date?) { loginRejectionTime = date }
-    func getLastForegroundCheckTime() -> Date? { foregroundCheckTime }
-    func setLastForegroundCheckTime(_ date: Date?) { foregroundCheckTime = date }
+    func getLastValidPurchases() -> Set<String> { lock.withLock { purchases } }
+    func setLastValidPurchases(_ purchases: Set<String>) { lock.withLock { self.purchases = purchases } }
+    func getLastValidationTime() -> Date? { lock.withLock { validationTime } }
+    func setLastValidationTime(_ date: Date?) { lock.withLock { validationTime = date } }
+    func getCachedUserStatus() -> UserSubscriptionStatus? { lock.withLock { status } }
+    func setCachedUserStatus(_ status: UserSubscriptionStatus) { lock.withLock { self.status = status } }
+    func getLastLoginRejectionTime() -> Date? { lock.withLock { loginRejectionTime } }
+    func setLastLoginRejectionTime(_ date: Date?) { lock.withLock { loginRejectionTime = date } }
+    func getLastForegroundCheckTime() -> Date? { lock.withLock { foregroundCheckTime } }
+    func setLastForegroundCheckTime(_ date: Date?) { lock.withLock { foregroundCheckTime = date } }
     func clearAllCache() {
-        purchases = []
-        status = nil
-        validationTime = nil
-        loginRejectionTime = nil
-        foregroundCheckTime = nil
+        lock.withLock {
+            purchases = []
+            status = nil
+            validationTime = nil
+            loginRejectionTime = nil
+            foregroundCheckTime = nil
+        }
     }
     func getOfflineProtectionStatus(maxGracePeriod _: TimeInterval) -> (isProtected: Bool, remainingTime: TimeInterval?) {
         (false, nil)
@@ -707,12 +716,13 @@ private final class ExpiredHistoryWithoutProtectionCache: PurchaseCacheProtocol 
     func shouldCheckOnForeground() -> Bool { false }
     func isInLoginCooldown() -> Bool { loginCooldown }
     func inferUserStatusFromPurchases() -> UserSubscriptionStatus {
-        purchases.isEmpty ? .newUser : .activeSubscriber
+        lock.withLock { purchases.isEmpty ? .newUser : .activeSubscriber }
     }
 }
 
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
-private final class LifetimeHistoryWithoutProtectionCache: PurchaseCacheProtocol {
+private final class LifetimeHistoryWithoutProtectionCache: PurchaseCacheProtocol, @unchecked Sendable {
+    private let lock = NSLock()
     private var purchases: Set<String> = ["stub.lifetime"]
     private var status: UserSubscriptionStatus? = .activeSubscriber
     private var validationTime: Date?
@@ -724,22 +734,24 @@ private final class LifetimeHistoryWithoutProtectionCache: PurchaseCacheProtocol
         self.loginCooldown = isInLoginCooldown
     }
 
-    func getLastValidPurchases() -> Set<String> { purchases }
-    func setLastValidPurchases(_ purchases: Set<String>) { self.purchases = purchases }
-    func getLastValidationTime() -> Date? { validationTime }
-    func setLastValidationTime(_ date: Date?) { validationTime = date }
-    func getCachedUserStatus() -> UserSubscriptionStatus? { status }
-    func setCachedUserStatus(_ status: UserSubscriptionStatus) { self.status = status }
-    func getLastLoginRejectionTime() -> Date? { loginRejectionTime }
-    func setLastLoginRejectionTime(_ date: Date?) { loginRejectionTime = date }
-    func getLastForegroundCheckTime() -> Date? { foregroundCheckTime }
-    func setLastForegroundCheckTime(_ date: Date?) { foregroundCheckTime = date }
+    func getLastValidPurchases() -> Set<String> { lock.withLock { purchases } }
+    func setLastValidPurchases(_ purchases: Set<String>) { lock.withLock { self.purchases = purchases } }
+    func getLastValidationTime() -> Date? { lock.withLock { validationTime } }
+    func setLastValidationTime(_ date: Date?) { lock.withLock { validationTime = date } }
+    func getCachedUserStatus() -> UserSubscriptionStatus? { lock.withLock { status } }
+    func setCachedUserStatus(_ status: UserSubscriptionStatus) { lock.withLock { self.status = status } }
+    func getLastLoginRejectionTime() -> Date? { lock.withLock { loginRejectionTime } }
+    func setLastLoginRejectionTime(_ date: Date?) { lock.withLock { loginRejectionTime = date } }
+    func getLastForegroundCheckTime() -> Date? { lock.withLock { foregroundCheckTime } }
+    func setLastForegroundCheckTime(_ date: Date?) { lock.withLock { foregroundCheckTime = date } }
     func clearAllCache() {
-        purchases = []
-        status = nil
-        validationTime = nil
-        loginRejectionTime = nil
-        foregroundCheckTime = nil
+        lock.withLock {
+            purchases = []
+            status = nil
+            validationTime = nil
+            loginRejectionTime = nil
+            foregroundCheckTime = nil
+        }
     }
     func getOfflineProtectionStatus(maxGracePeriod _: TimeInterval) -> (isProtected: Bool, remainingTime: TimeInterval?) {
         (false, nil)
@@ -748,34 +760,37 @@ private final class LifetimeHistoryWithoutProtectionCache: PurchaseCacheProtocol
     func shouldCheckOnForeground() -> Bool { false }
     func isInLoginCooldown() -> Bool { loginCooldown }
     func inferUserStatusFromPurchases() -> UserSubscriptionStatus {
-        purchases.isEmpty ? .newUser : .activeSubscriber
+        lock.withLock { purchases.isEmpty ? .newUser : .activeSubscriber }
     }
 }
 
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
-private final class SubscriptionHistoryOnlyCache: PurchaseCacheProtocol {
+private final class SubscriptionHistoryOnlyCache: PurchaseCacheProtocol, @unchecked Sendable {
+    private let lock = NSLock()
     private var purchases: Set<String> = []
     private var status: UserSubscriptionStatus?
     private var validationTime: Date?
     private var loginRejectionTime: Date?
     private var foregroundCheckTime: Date?
 
-    func getLastValidPurchases() -> Set<String> { purchases }
-    func setLastValidPurchases(_ purchases: Set<String>) { self.purchases = purchases }
-    func getLastValidationTime() -> Date? { validationTime }
-    func setLastValidationTime(_ date: Date?) { validationTime = date }
-    func getCachedUserStatus() -> UserSubscriptionStatus? { status }
-    func setCachedUserStatus(_ status: UserSubscriptionStatus) { self.status = status }
-    func getLastLoginRejectionTime() -> Date? { loginRejectionTime }
-    func setLastLoginRejectionTime(_ date: Date?) { loginRejectionTime = date }
-    func getLastForegroundCheckTime() -> Date? { foregroundCheckTime }
-    func setLastForegroundCheckTime(_ date: Date?) { foregroundCheckTime = date }
+    func getLastValidPurchases() -> Set<String> { lock.withLock { purchases } }
+    func setLastValidPurchases(_ purchases: Set<String>) { lock.withLock { self.purchases = purchases } }
+    func getLastValidationTime() -> Date? { lock.withLock { validationTime } }
+    func setLastValidationTime(_ date: Date?) { lock.withLock { validationTime = date } }
+    func getCachedUserStatus() -> UserSubscriptionStatus? { lock.withLock { status } }
+    func setCachedUserStatus(_ status: UserSubscriptionStatus) { lock.withLock { self.status = status } }
+    func getLastLoginRejectionTime() -> Date? { lock.withLock { loginRejectionTime } }
+    func setLastLoginRejectionTime(_ date: Date?) { lock.withLock { loginRejectionTime = date } }
+    func getLastForegroundCheckTime() -> Date? { lock.withLock { foregroundCheckTime } }
+    func setLastForegroundCheckTime(_ date: Date?) { lock.withLock { foregroundCheckTime = date } }
     func clearAllCache() {
-        purchases = []
-        status = nil
-        validationTime = nil
-        loginRejectionTime = nil
-        foregroundCheckTime = nil
+        lock.withLock {
+            purchases = []
+            status = nil
+            validationTime = nil
+            loginRejectionTime = nil
+            foregroundCheckTime = nil
+        }
     }
     func getOfflineProtectionStatus(maxGracePeriod _: TimeInterval) -> (isProtected: Bool, remainingTime: TimeInterval?) {
         (false, nil)
@@ -784,7 +799,7 @@ private final class SubscriptionHistoryOnlyCache: PurchaseCacheProtocol {
     func shouldCheckOnForeground() -> Bool { false }
     func isInLoginCooldown() -> Bool { false }
     func inferUserStatusFromPurchases() -> UserSubscriptionStatus {
-        purchases.isEmpty ? .newUser : .activeSubscriber
+        lock.withLock { purchases.isEmpty ? .newUser : .activeSubscriber }
     }
 
     // 有订阅历史、但当前权益为空：用于验证过期订阅者不会被回退成新用户。
@@ -832,7 +847,8 @@ private final class StickyHistoryPurchaseCache: PurchaseCacheProtocol {
 }
 
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
-private final class AlwaysCheckForegroundPurchaseCache: PurchaseCacheProtocol {
+private final class AlwaysCheckForegroundPurchaseCache: PurchaseCacheProtocol, @unchecked Sendable {
+    private let lock = NSLock()
     private var purchases: Set<String> = ["stub.month"]
     private var status: UserSubscriptionStatus? = .activeSubscriber
     private var validationTime: Date?
@@ -840,27 +856,32 @@ private final class AlwaysCheckForegroundPurchaseCache: PurchaseCacheProtocol {
     private var foregroundCheckTime: Date?
     /// 前台刷新的函数体每跑一遍恰好写一次它——数写入次数就是数「跑了几遍」，
     /// 比数某个下游调用稳：下游一趟里读几次权益是实现细节。
-    private(set) var foregroundCheckWriteCount = 0
+    private var _foregroundCheckWriteCount = 0
+    var foregroundCheckWriteCount: Int { lock.withLock { _foregroundCheckWriteCount } }
 
-    func getLastValidPurchases() -> Set<String> { purchases }
-    func setLastValidPurchases(_ purchases: Set<String>) { self.purchases = purchases }
-    func getLastValidationTime() -> Date? { validationTime }
-    func setLastValidationTime(_ date: Date?) { validationTime = date }
-    func getCachedUserStatus() -> UserSubscriptionStatus? { status }
-    func setCachedUserStatus(_ status: UserSubscriptionStatus) { self.status = status }
-    func getLastLoginRejectionTime() -> Date? { loginRejectionTime }
-    func setLastLoginRejectionTime(_ date: Date?) { loginRejectionTime = date }
-    func getLastForegroundCheckTime() -> Date? { foregroundCheckTime }
+    func getLastValidPurchases() -> Set<String> { lock.withLock { purchases } }
+    func setLastValidPurchases(_ purchases: Set<String>) { lock.withLock { self.purchases = purchases } }
+    func getLastValidationTime() -> Date? { lock.withLock { validationTime } }
+    func setLastValidationTime(_ date: Date?) { lock.withLock { validationTime = date } }
+    func getCachedUserStatus() -> UserSubscriptionStatus? { lock.withLock { status } }
+    func setCachedUserStatus(_ status: UserSubscriptionStatus) { lock.withLock { self.status = status } }
+    func getLastLoginRejectionTime() -> Date? { lock.withLock { loginRejectionTime } }
+    func setLastLoginRejectionTime(_ date: Date?) { lock.withLock { loginRejectionTime = date } }
+    func getLastForegroundCheckTime() -> Date? { lock.withLock { foregroundCheckTime } }
     func setLastForegroundCheckTime(_ date: Date?) {
-        foregroundCheckTime = date
-        foregroundCheckWriteCount += 1
+        lock.withLock {
+            foregroundCheckTime = date
+            _foregroundCheckWriteCount += 1
+        }
     }
     func clearAllCache() {
-        purchases = []
-        status = nil
-        validationTime = nil
-        loginRejectionTime = nil
-        foregroundCheckTime = nil
+        lock.withLock {
+            purchases = []
+            status = nil
+            validationTime = nil
+            loginRejectionTime = nil
+            foregroundCheckTime = nil
+        }
     }
     func getOfflineProtectionStatus(maxGracePeriod _: TimeInterval) -> (isProtected: Bool, remainingTime: TimeInterval?) {
         (true, 60)
@@ -869,7 +890,7 @@ private final class AlwaysCheckForegroundPurchaseCache: PurchaseCacheProtocol {
     func shouldCheckOnForeground() -> Bool { true }
     func isInLoginCooldown() -> Bool { false }
     func inferUserStatusFromPurchases() -> UserSubscriptionStatus {
-        purchases.isEmpty ? .newUser : .activeSubscriber
+        lock.withLock { purchases.isEmpty ? .newUser : .activeSubscriber }
     }
 }
 

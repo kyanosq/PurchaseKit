@@ -181,23 +181,24 @@ final class StoreKitTestingPlatformTests: XCTestCase {
         )
     }
 
-    /// 在受影响的 iOS 26.5 模拟器运行时上，整体判据必须为「受影响」，以保留已记录的本地跳过行为；
-    /// 同时证明运行时探测真实读取了 OS 版本。非受影响运行时（CI）上为 no-op。
+    /// 在 iOS 26.5 模拟器运行时上，整体判据必须与构建工具链版本自洽：早于 26.6 判为受影响，
+    /// 达到或超过 26.6 判为已修复（不再跳过）。非受影响运行时上为 no-op。
     func testOnAffectedRuntimeDetectionSkipsAsDocumented() {
         #if targetEnvironment(simulator)
         let onAffectedRuntime = StoreKitTestingPlatform.currentRuntimeVersion.majorVersion == 26
             && StoreKitTestingPlatform.currentRuntimeVersion.minorVersion == 5
         if onAffectedRuntime {
-            XCTAssertTrue(
+            let expected = StoreKitTestingPlatform.isAffectedToolchain(StoreKitTestingPlatform.currentToolchainVersion)
+            XCTAssertEqual(
                 StoreKitTestingPlatform.isAffectedByStoreKitConfigPushDefect,
-                "iOS 26.5 模拟器运行时上应判定为受影响（保留已记录的本地跳过）"
+                expected,
+                "iOS 26.5 模拟器运行时上是否受影响必须由构建工具链版本决定"
             )
         }
         #endif
     }
 
-    /// 在受影响的 iOS 26.5 模拟器运行时上，构建工具链版本应可被探测到（证明 DTPlatformVersion/
-    /// DTSDKName 读取生效），且解析为早于 26.6 的版本。非受影响运行时（CI）上为 no-op。
+    /// 在 iOS 26.5 模拟器运行时上，构建工具链版本应可被探测到，且判定结果与 `isAffectedToolchain` 一致。
     func testToolchainDetectionSucceedsOnAffectedRuntime() {
         #if targetEnvironment(simulator)
         let onAffectedRuntime = StoreKitTestingPlatform.currentRuntimeVersion.majorVersion == 26
@@ -209,9 +210,10 @@ final class StoreKitTestingPlatformTests: XCTestCase {
                 "受影响运行时上应能从构建产物探测到工具链版本（DTPlatformVersion/DTSDKName）"
             )
             if let detected {
-                XCTAssertTrue(
+                XCTAssertEqual(
+                    StoreKitTestingPlatform.isAffectedByStoreKitConfigPushDefect,
                     StoreKitTestingPlatform.isAffectedToolchain(detected),
-                    "探测到的工具链版本在受影响运行时应早于 26.6"
+                    "探测到的工具链版本应准确驱动受影响判据"
                 )
             }
         }

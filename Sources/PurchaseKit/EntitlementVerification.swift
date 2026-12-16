@@ -3,11 +3,13 @@ import StoreKit
 
 /// The verified fields consumed by the delivery/refresh commit. No public construction or authorization API.
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
-struct EntitlementTransaction {
+struct EntitlementTransaction: Sendable {
     let productID: String
     let productType: Product.ProductType
     var id: UInt64? = nil
+    var originalID: UInt64? = nil
     var purchaseDate: Date? = nil
+    var signedDate: Date? = nil
     var expirationDate: Date? = nil
     var revocationDate: Date? = nil
     var isUpgraded = false
@@ -34,7 +36,9 @@ extension VerificationResult where SignedType == Transaction {
                 productID: transaction.productID,
                 productType: transaction.productType,
                 id: transaction.id,
+                originalID: transaction.originalID,
                 purchaseDate: transaction.purchaseDate,
+                signedDate: transaction.signedDate,
                 expirationDate: transaction.expirationDate,
                 revocationDate: transaction.revocationDate,
                 isUpgraded: transaction.isUpgraded,

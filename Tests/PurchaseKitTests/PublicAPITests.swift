@@ -66,7 +66,7 @@ extension PublicAPITests {
     /// 源码契约：StoreKitManager.swift 不得再包含已下线的不安全默认（catalog = .stub）
     /// 或空操作 analytics/campaign API。读取真实源文件断言，防止回归。
     func testStoreKitManagerSourceOmitsUnsafeDefaultsAndNoOpAPIs() throws {
-        let testFile = URL(fileURLWithPath: #file)
+        let testFile = URL(fileURLWithPath: #filePath)
         let repoRoot = testFile
             .deletingLastPathComponent()   // Tests/PurchaseKitTests
             .deletingLastPathComponent()   // Tests
@@ -94,7 +94,7 @@ extension PublicAPITests {
     /// `.offerNotAvailable`，**不得**静默退回原价购买（即不得对该分支返回空 option set）。
     /// 读取真实源文件锁定 fail-closed 路径，防止回归为“静默原价”的不安全默认。
     func testStoreKitManagerSourceFailClosesPromotionalOfferWithoutSigner() throws {
-        let testFile = URL(fileURLWithPath: #file)
+        let testFile = URL(fileURLWithPath: #filePath)
         let repoRoot = testFile
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -130,7 +130,7 @@ extension PublicAPITests {
     /// 读取 `Sources/PurchaseKit` 下全部 `.swift`，断言被移除的 API 名与宿主文案不再回归。
     /// 这锁定「展示标题 / 徽章 / 消息 / 紧迫感 / 计划推荐 / 本地化周期标签由宿主负责」的公开边界。
     func testProductionSourcesOmitHostFacingMarketingCopy() throws {
-        let testFile = URL(fileURLWithPath: #file)
+        let testFile = URL(fileURLWithPath: #filePath)
         let repoRoot = testFile
             .deletingLastPathComponent()   // Tests/PurchaseKitTests
             .deletingLastPathComponent()   // Tests

@@ -3,6 +3,25 @@
 遵循 [Semantic Versioning](https://semver.org/)。版本策略见 [DELIVERY.md](DELIVERY.md)：
 `0.x.y` 期间，任何公共 API、**行为**或持久化键的破坏性变更都提升 minor 版本。
 
+## 0.4.2（2026-12-16）
+
+- **原子账本与持久化安全（经 11 轮深度形式化审查与修复）**：
+  - 引入单键原子权益账本 `EntitlementLedger`、对称 fail-closed 来源交集与 5 步严格提交回读顺序（核心分键 -> 验证时间清理 -> 原子账本 -> 原始版本键 -> 验证时间写入与失败回滚）；自定义 `PurchaseCacheProtocol` 通过命名空间化 `PersistentSidecarDurabilityStore` 获得跨重建、跨值类型与跨重启的同等保护（且不迁移宿主旧键）。
+  - 新增独立的 `upgradedTransactionIDsKey`、`chainNegativeWatermarksKey`、`revokedReversalsKey`、`knownGraceDeadlinesKey` 与 `resetGenerationKey`，杜绝旧正交易重放、同链历史升级丢失、单键删失败冷启动重播买断及普通完整快照版本滞后误判为重置；支持逐来源独立 `lastVerifiedAt` 离线保护窗口与 `10µs` 统一时间容差。
+  - `updateSubscriptionGroupStatus()` 跨全部订阅组拉取并按单调请求序号与共享重置代数裁决发布权，同交易续订签名（`renewalInfo.signedDate`）在 `.inGracePeriod` / `.expired` / `.inBillingRetryPeriod` / `.subscribed` 间统一对称比较，禁止跨交易 ID 或跨主要来源污染续订意图，并在本实例/跨实例重置期间仍持久化已验证交易的撤销墓碑。
+- **并发、取消与生命周期修复**：
+  - 单飞刷新 `SharedEntitlementRefresh` 在调用 `currentEntitlements()` 开流前同步捕获修订号、快照纪元、命名空间版本与进程内重置代数（`NamespaceResetRegistry`），通过 `WaiterCancellationGate` 原子协调取消与等待者注册，支持跨重置代次退役旧流与替代扫描跟随；挂起等待期间均不强持有 `self`，释放外部引用后可立即 `deinit`。
+  - `SignerSerializationRegistry` 与 `ProductsLoadFlight` 将排队等待取消与底层执行解耦：取消排队调用方立即抛出 `CancellationError`，不阻塞等待前序请求，同时严格保持签名器非重入串行语义。
+  - `initTask` 并发独立执行商品加载与静默权益校验，`deliverTransaction` 后台异步刷新非必需元数据并修正重试通知去重。
+- **购买与缓存边界修复**：
+  - 隔离离线订阅缓存 `offlineCachedSubscriptionIDs` 与已验证记录；显式 `.introductory` 核对模式、周期与明确传入展示价；显式 `.offerCode` / `.promotional` / `purchaseWinBack` 严格 fail-closed 并在下单前同步跨实例重置状态；统一购买路径错误映射（`normalizeStoreError`）与 `OfferStrategy` 同类日历周期精确折扣换算；`PurchaseCache` 使用 `ContinuousClock` 单调时钟上界（无 `systemUptime`），通过隐私清单审计。
+- **Swift 6 & 全平台兼容 & 验证**：
+  - 生产目标通过 Swift 6 Debug / Release 严格并发零警告编译，通过 macOS / iOS Simulator / watchOS / tvOS 四平台零告警类型检查；231 项单元测试在本地 macOS 与 Mac Studio iOS Simulator 全部 0 失败通过（18 项需宿主 App 的 StoreKit 集成测试按既定规则跳过）。
+
+## 0.4.1（2026-12-16）
+
+- 修复冷启动延迟初始化竞态、迟到旧交易按 `productID` 误删活跃订阅、登录冷却误拦非交互式 `currentEntitlements` 刷新、二次冷启动丢失过期订阅者身份与时钟回拨缺陷（后续已被 `0.4.2` 完整替代）。
+
 ## 0.4.0（2026-10-11）
 
 - 新增 App Store Win-Back 优惠（iOS 18 起，无需服务器签名）：`eligibleWinBackOfferIDs` 从已验证续订信息读资格，
