@@ -1,5 +1,8 @@
 import Foundation
 import StoreKit
+import os
+
+private let statusLog = Logger(subsystem: "PurchaseKit", category: "SubscriptionStatus")
 
 // MARK: - StoreKit Service Protocol
 
@@ -24,6 +27,9 @@ public protocol StoreKitServiceProtocol: Sendable {
     
     /// 获取事务更新流
     func transactionUpdates() -> TransactionUpdatesStream
+
+    /// 已验证的订阅状态变更信号（如自然到期、进入/退出账单宽限期，未必产生新交易）
+    func subscriptionStatusChanges() -> AsyncStream<Void>
     
     /// 同步 App Store 状态
     func sync() async throws
@@ -32,6 +38,13 @@ public protocol StoreKitServiceProtocol: Sendable {
     
     /// 验证交易
     func checkVerified<T>(_ result: VerificationResult<T>) throws -> T
+}
+
+@available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
+public extension StoreKitServiceProtocol {
+    func subscriptionStatusChanges() -> AsyncStream<Void> {
+        AsyncStream { $0.finish() }
+    }
 }
 
 // MARK: - Type Aliases for Streams
@@ -94,6 +107,25 @@ public final class RealStoreKitService: StoreKitServiceProtocol {
     
     public func sync() async throws {
         try await AppStore.sync()
+    }
+
+    public func subscriptionStatusChanges() -> AsyncStream<Void> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let producer = Task {
+                for await status in Product.SubscriptionInfo.Status.updates {
+                    guard !Task.isCancelled else { break }
+                    guard case .verified = status.transaction, case .verified = status.renewalInfo else {
+                        statusLog.error("Ignoring an unverified subscription status change")
+                        continue
+                    }
+                    continuation.yield(())
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { @Sendable _ in
+                producer.cancel()
+            }
+        }
     }
     
     public func checkVerified<T>(_ result: VerificationResult<T>) throws -> T {

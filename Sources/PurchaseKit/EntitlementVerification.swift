@@ -15,6 +15,7 @@ struct EntitlementTransaction: Sendable {
     var isUpgraded = false
     var isTrial = false
     var ownershipType: Transaction.OwnershipType? = nil
+    var price: Decimal? = nil
     var transaction: Transaction? = nil
 }
 
@@ -44,6 +45,7 @@ extension VerificationResult where SignedType == Transaction {
                 isUpgraded: transaction.isUpgraded,
                 isTrial: isTrial,
                 ownershipType: transaction.ownershipType,
+                price: transaction.price,
                 transaction: transaction
             )
         }

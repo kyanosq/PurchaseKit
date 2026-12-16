@@ -182,6 +182,12 @@ public final class StoreKitManager {
     public private(set) var currentOffer: OfferType = .none
     public private(set) var products: [Product] = []
     public private(set) var purchasedProductIDs: Set<String> = []
+    /// 仅在内存中记录经签名验证、金额明确为零的有效终身买断商品 ID；绝不从缓存或商品列表推断。
+    public private(set) var zeroPriceLifetimeProductIDs: Set<String> = []
+    /// 本进程内至少已完成并提交过一次完整的 `Transaction.currentEntitlements` 已验证快照。
+    public private(set) var hasVerifiedCurrentEntitlements = false
+    /// 本进程内已提交过一次已验证的撤销/退款交易（在完整快照提交无撤销后复位）。
+    public private(set) var hasVerifiedRevocation = false
     public private(set) var subscriptionGroupStatus: RenewalState = .expired
     public private(set) var activeTransaction: Transaction?
     public private(set) var eligiblePromotionalOffers: [Product.SubscriptionOffer] = []
@@ -196,6 +202,7 @@ public final class StoreKitManager {
         private let lock = NSLock()
         private var initTask: Task<Void, Never>?
         private var updateListenerTask: Task<Void, Never>?
+        private var subscriptionStatusTask: Task<Void, Never>?
         private var refundCheckTask: Task<Void, Never>?
         private var postDeliveryRefreshTask: Task<Void, Never>?
         private var productsLoadCancel: (@Sendable () -> Void)?
@@ -212,6 +219,13 @@ public final class StoreKitManager {
         func setUpdateListenerTask(_ task: Task<Void, Never>?) {
             let previous = lock.withLock { () -> Task<Void, Never>? in
                 let old = updateListenerTask; updateListenerTask = task; return old
+            }
+            previous?.cancel()
+        }
+
+        func setSubscriptionStatusTask(_ task: Task<Void, Never>?) {
+            let previous = lock.withLock { () -> Task<Void, Never>? in
+                let old = subscriptionStatusTask; subscriptionStatusTask = task; return old
             }
             previous?.cancel()
         }
@@ -243,10 +257,11 @@ public final class StoreKitManager {
         }
 
         func shutdown() {
-            let (t1, t2, t3, t4, cancelProducts, refresh, obs) = lock.withLock {
-                let res = (initTask, updateListenerTask, refundCheckTask, postDeliveryRefreshTask, productsLoadCancel, activeEntitlementRefresh, foregroundObserver)
+            let (t1, t2, t2b, t3, t4, cancelProducts, refresh, obs) = lock.withLock {
+                let res = (initTask, updateListenerTask, subscriptionStatusTask, refundCheckTask, postDeliveryRefreshTask, productsLoadCancel, activeEntitlementRefresh, foregroundObserver)
                 initTask = nil
                 updateListenerTask = nil
+                subscriptionStatusTask = nil
                 refundCheckTask = nil
                 postDeliveryRefreshTask = nil
                 productsLoadCancel = nil
@@ -256,6 +271,7 @@ public final class StoreKitManager {
             }
             t1?.cancel()
             t2?.cancel()
+            t2b?.cancel()
             t3?.cancel()
             t4?.cancel()
             cancelProducts?()
@@ -454,6 +470,7 @@ public final class StoreKitManager {
         let signedDate: Date?
         let expirationDate: Date?
         let isTrial: Bool
+        let isZeroPriceLifetime: Bool
         let ownershipType: Transaction.OwnershipType?
         /// 仅在由权威 `Transaction.currentEntitlements` 快照证明仍有权（如账单宽限期）时为真。
         let provenByCurrentEntitlements: Bool
@@ -917,6 +934,7 @@ public final class StoreKitManager {
 
         restoreStateFromCache()
         lifecycle.setUpdateListenerTask(listenForTransactions())
+        lifecycle.setSubscriptionStatusTask(listenForSubscriptionStatusChanges())
 
         let initDelayNanoseconds = Self.clampedDelayNanoseconds(config.storeKitInitDelay)
         let entryResetEpoch = self.resetEpoch
@@ -1358,6 +1376,9 @@ public final class StoreKitManager {
             offlineCachedSources.removeAll()
             offlineCachedSubscriptionIDs.removeAll()
             purchasedProductIDs = []
+            zeroPriceLifetimeProductIDs = []
+            hasVerifiedCurrentEntitlements = false
+            hasVerifiedRevocation = false
             subscriptionGroupStatus = .expired
             eligibleWinBackOfferIDs = []
             eligibleIntroductoryOfferProductIDs = []
@@ -1668,6 +1689,7 @@ public final class StoreKitManager {
                 isRecordExpired(rec, now: now) ? nil : rec.productID
             })
             purchasedProductIDs = activeProductIDs.union(offlineCachedSubscriptionIDs).union(remainingLifetime)
+            zeroPriceLifetimeProductIDs.formIntersection(activeZeroPriceLifetimeProductIDs(from: activeEntitlementRecords, now: now))
             reconcileDerivedGroupStatusAfterMutation(
                 revokedAnySubscription: revokedAnySubscription,
                 removedAnySubscription: removedAnySubscription
@@ -2191,6 +2213,45 @@ public final class StoreKitManager {
             }
         } catch {
             storeLog.error("Transaction not delivered; left unfinished: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private func listenForSubscriptionStatusChanges() -> Task<Void, Never> {
+        let changes = storeKitService.subscriptionStatusChanges()
+        let ownerRef = WeakManagerRef(self)
+        return Task {
+            for await _ in changes {
+                guard !Task.isCancelled else { return }
+                let entryResetEpoch: Int? = await MainActor.run {
+                    guard let owner = ownerRef.value, !Task.isCancelled else { return nil }
+                    return owner.resetEpoch
+                }
+                guard let entryResetEpoch else { return }
+                do {
+                    // 订阅到期、退回账单重试等状态变化未必产生新交易；强制重启一次新的无交互快照扫描，
+                    // 避免复用状态变更前已发起的旧扫描，且绝不调用 AppStore.sync()。
+                    try await Self.runSharedRefreshFollowingSupersede(
+                        ownerRef: ownerRef,
+                        forceRestart: true,
+                        entryResetEpoch: entryResetEpoch
+                    )
+                } catch is CancellationError {
+                    if Task.isCancelled { return }
+                    continue
+                } catch {
+                    storeLog.info("Subscription status refresh did not complete: \(String(describing: error), privacy: .public)")
+                    continue
+                }
+                guard !Task.isCancelled else { return }
+                await Self.refreshMetadataWithoutRetainingOwner(
+                    ownerRef: ownerRef,
+                    expectedResetEpoch: entryResetEpoch,
+                    expectedGeneration: nil,
+                    expectedRevision: nil,
+                    recalculateStatus: true,
+                    optimizeOffer: true
+                )
+            }
         }
     }
 
@@ -4215,6 +4276,17 @@ public final class StoreKitManager {
         }
     }
 
+    private func activeZeroPriceLifetimeProductIDs(
+        from records: [EntitlementSourceKey: EntitlementRecord],
+        now: Date
+    ) -> Set<String> {
+        Set(records.values.compactMap { rec -> String? in
+            rec.productType == .nonConsumable && rec.isZeroPriceLifetime && !isRecordExpired(rec, now: now)
+                ? rec.productID
+                : nil
+        })
+    }
+
     // MARK: - Entitlement Application & Reconciliation
 
     private func supports(_ item: EntitlementTransaction) -> Bool {
@@ -4753,6 +4825,8 @@ public final class StoreKitManager {
         var removedPersistedSourceKeys: Set<String> = []
         var newlyObservedGraceDeadlines: [UInt64: PurchaseCache.GraceDeadlineRecord] = [:]
         var touchedItemIDs: Set<UInt64> = []
+        var freshSnapshotZeroPriceIDs: Set<String> = []
+        let revokedAnyInBatch = items.contains { supports($0) && $0.revocationDate != nil }
 
         var groupedByProduct: [String: [EntitlementTransaction]] = [:]
         for item in items where supports(item) {
@@ -5426,6 +5500,11 @@ public final class StoreKitManager {
                     }
                 }
 
+                let isZeroPriceLifetime = item.productType == .nonConsumable && !isExpired && item.price == .zero
+                if isZeroPriceLifetime {
+                    freshSnapshotZeroPriceIDs.insert(productID)
+                }
+
                 if !complete,
                    alreadyPersistedInCache,
                    let existing = records[sourceKey],
@@ -5436,6 +5515,7 @@ public final class StoreKitManager {
                    Self.datesEqual(existing.expirationDate, item.expirationDate),
                    Self.datesEqual(existing.signedDate, item.signedDate),
                    existing.isTrial == item.isTrial,
+                   existing.isZeroPriceLifetime == isZeroPriceLifetime,
                    existing.ownershipType == item.ownershipType,
                    existing.provenByCurrentEntitlements == provenGrace,
                    Self.datesEqual(existing.graceObservedAt, priorGraceObservedAt),
@@ -5477,6 +5557,7 @@ public final class StoreKitManager {
                     signedDate: item.signedDate,
                     expirationDate: item.expirationDate,
                     isTrial: item.isTrial,
+                    isZeroPriceLifetime: isZeroPriceLifetime,
                     ownershipType: item.ownershipType,
                     provenByCurrentEntitlements: provenGrace,
                     graceObservedAt: priorGraceObservedAt,
@@ -5532,6 +5613,14 @@ public final class StoreKitManager {
 
         // 严格区分“仅忽略/幂等重复的交易”与“真实状态变更”（P1-04 / P1-06 / test29）。
         guard didMutate else {
+            if currentSnapshot {
+                zeroPriceLifetimeProductIDs = freshSnapshotZeroPriceIDs.intersection(
+                    activeZeroPriceLifetimeProductIDs(from: records, now: now)
+                )
+            }
+            if revokedAnyInBatch {
+                hasVerifiedRevocation = true
+            }
             return ApplyEntitlementsOutcome(didMutate: false, appliedRevocation: false)
         }
 
@@ -5955,6 +6044,26 @@ public final class StoreKitManager {
             }
         }
 
+        if persisted {
+            if currentSnapshot {
+                zeroPriceLifetimeProductIDs = freshSnapshotZeroPriceIDs.intersection(
+                    activeZeroPriceLifetimeProductIDs(from: records, now: now)
+                )
+            } else {
+                zeroPriceLifetimeProductIDs = activeZeroPriceLifetimeProductIDs(from: records, now: now)
+            }
+            if complete && currentSnapshot {
+                hasVerifiedCurrentEntitlements = true
+            }
+            if revokedAnyInBatch {
+                hasVerifiedRevocation = true
+            } else if complete && currentSnapshot {
+                hasVerifiedRevocation = false
+            }
+        } else {
+            zeroPriceLifetimeProductIDs = []
+        }
+
         // 若主要有效订阅替换为了另一来源/交易，立即清除旧订阅的已验证续订意图与宽限状态（R9 P1-5 / R11 P1-6）。
         if hasSubscription {
             let bestChanged = renewalInfoVerified
@@ -5992,6 +6101,7 @@ public final class StoreKitManager {
     private func applyOfflineValidationSynchronously() {
         let now = Date()
         entitlementRevision += 1
+        zeroPriceLifetimeProductIDs = []
         entitlementHasActiveSubscription = false
         entitlementIsTrial = false
         activeTransaction = nil
@@ -6525,6 +6635,9 @@ public final class StoreKitManager {
         localNamespaceVersion = durability.getRawNamespaceVersion()
         localNamespaceResetGeneration = NamespaceResetRegistry.shared.generation(for: config.namespace)
         purchasedProductIDs = []
+        zeroPriceLifetimeProductIDs = []
+        hasVerifiedCurrentEntitlements = false
+        hasVerifiedRevocation = false
         offlineCachedSubscriptionIDs = []
         offlineCachedSources.removeAll()
         activeEntitlementRecords.removeAll()
