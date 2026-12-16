@@ -21,12 +21,14 @@ public struct PricingFormatter {
     // MARK: - Basic Formatting
 
     public func formatCurrency(_ value: Double) -> String {
+        guard value.isFinite else { return "" }
         if let formatted = currencyFormatter.string(from: NSNumber(value: value)) { return formatted }
-        // NumberFormatter 失败时退回 locale 自身货币符号，而不是硬编码人民币符号。
-        return "\(locale.currencySymbol ?? "")\(Int(value))"
+        // NumberFormatter 失败时退回安全字符串格式化，避免 Int(value) 对大数或非有限值崩溃。
+        return "\(locale.currencySymbol ?? "")\(String(format: "%.2f", value))"
     }
 
     public func formatCurrency(_ decimal: Decimal) -> String {
+        guard !decimal.isNaN else { return "" }
         if let formatted = currencyFormatter.string(from: decimal as NSDecimalNumber) { return formatted }
         return "\(locale.currencySymbol ?? "")\(decimal)"
     }
@@ -73,8 +75,9 @@ public struct PricingFormatter {
     /// 年订阅的月均价格。直接用 StoreKit 的 `Decimal` 与 `product.priceFormatStyle`，
     /// 避免把 Decimal 转成 Double 再格式化造成的精度与 locale 漂移。
     public func monthlyEquivalent(for product: Product) -> String? {
-        guard product.subscription?.subscriptionPeriod.unit == .year else { return nil }
-        let monthly = product.price / Decimal(12)
+        guard let period = product.subscription?.subscriptionPeriod, period.unit == .year else { return nil }
+        let months = Decimal(12 * max(1, period.value))
+        let monthly = product.price / months
         return monthly.formatted(product.priceFormatStyle)
     }
 

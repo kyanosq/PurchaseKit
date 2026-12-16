@@ -83,8 +83,12 @@ public final class PurchaseCache: PurchaseCacheProtocol {
 
     /// 兼容历史上以 `Date` 或正数 epoch `Double`/`NSNumber` 写入的缓存时间。
     private static func storedDate(_ raw: Any?) -> Date? {
-        if let date = raw as? Date { return date }
-        guard let number = raw as? NSNumber, number.doubleValue > 0 else { return nil }
+        if let date = raw as? Date {
+            return date.timeIntervalSinceReferenceDate.isFinite ? date : nil
+        }
+        guard let number = raw as? NSNumber,
+              number.doubleValue.isFinite,
+              number.doubleValue > 0 else { return nil }
         return Date(timeIntervalSince1970: number.doubleValue)
     }
 
@@ -166,8 +170,10 @@ public final class PurchaseCache: PurchaseCacheProtocol {
     
     public func isInLoginCooldown() -> Bool {
         guard let lastRejection = getLastLoginRejectionTime() else { return false }
+        guard config.loginCooldownPeriod.isFinite, config.loginCooldownPeriod > 0 else { return false }
         let elapsed = Date().timeIntervalSince(lastRejection)
-        return elapsed < config.loginCooldownPeriod
+        // 时钟回拨（elapsed < 0）不得将冷却期永久锁死。
+        return elapsed >= 0 && elapsed < config.loginCooldownPeriod
     }
     
     // MARK: - Foreground Check
@@ -268,10 +274,17 @@ public final class PurchaseCache: PurchaseCacheProtocol {
         guard let lastValidation = getLastValidationTime() else {
             return (false, nil)
         }
-        
+        guard maxGracePeriod.isFinite, maxGracePeriod > 0 else {
+            return (false, nil)
+        }
+
         let timeSinceLastValidation = Date().timeIntervalSince(lastValidation)
+        // 时钟回拨（上次验证时间晚于当前时间）必须 fail closed，避免授予超期离线宽限。
+        guard timeSinceLastValidation >= 0 else {
+            return (false, nil)
+        }
         let remainingTime = maxGracePeriod - timeSinceLastValidation
-        
+
         return (remainingTime > 0, remainingTime > 0 ? remainingTime : nil)
     }
     
@@ -288,21 +301,23 @@ public final class PurchaseCache: PurchaseCacheProtocol {
         // 检查是否有购买记录需要验证
         let purchases = getLastValidPurchases()
         guard !purchases.isEmpty else { return false }
-        
+
         guard let lastValidation = getLastValidationTime() else {
             return true // 有购买但从未验证过，需要验证
         }
-        
-        let daysSinceLastValidation = Date().timeIntervalSince(lastValidation) / (24 * 60 * 60)
-        return daysSinceLastValidation > (config.startupValidationInterval / (24 * 60 * 60))
+
+        let elapsed = Date().timeIntervalSince(lastValidation)
+        if elapsed < 0 { return true }
+        return elapsed > config.startupValidationInterval
     }
-    
+
     public func shouldCheckOnForeground() -> Bool {
         guard let lastCheck = getLastForegroundCheckTime() else {
             return true // 从未检查过
         }
-        let hours = Date().timeIntervalSince(lastCheck) / 3600
-        return hours >= (config.foregroundCheckInterval / 3600)
+        let elapsed = Date().timeIntervalSince(lastCheck)
+        if elapsed < 0 { return true }
+        return elapsed >= config.foregroundCheckInterval
     }
     
     // MARK: - Logging helper

@@ -6,7 +6,8 @@ import StoreKit
 final class StoreKitManagerRestorePurchasesTests: XCTestCase {
 
     func testRestorePurchases_PropagatesUpdateUserPurchasesError() async throws {
-        let cache = AlwaysCooldownPurchaseCache()
+        // 即使持久化层拒绝写入，restorePurchases 也必须把 updateUserPurchases 的失败抛给调用方。
+        let cache = FailingWritePurchaseCache()
         let service = EmptyEntitlementsStoreKitService()
 
         let manager = await MainActor.run {
@@ -23,13 +24,13 @@ final class StoreKitManagerRestorePurchasesTests: XCTestCase {
             XCTFail("Expected restorePurchases() to throw when updateUserPurchases fails")
         } catch let error as StoreError {
             switch error {
-            case .userCancelled:
+            case .unknown:
                 break
             default:
-                XCTFail("Expected userCancelled, got \(error)")
+                XCTFail("Expected StoreError.unknown from persistence failure, got \(error)")
             }
         } catch {
-            XCTFail("Expected StoreError.userCancelled, got \(error)")
+            XCTFail("Expected StoreError, got \(error)")
         }
     }
 
@@ -115,7 +116,7 @@ final class StoreKitManagerRestorePurchasesTests: XCTestCase {
             )
         }
 
-        await manager.forceRefreshPurchases()
+        await manager.handleOfflineValidation()
 
         let status = await manager.userStatus
         XCTAssertEqual(
@@ -292,7 +293,7 @@ final class StoreKitManagerRestorePurchasesTests: XCTestCase {
             )
         }
 
-        await manager.forceRefreshPurchases()
+        await manager.handleOfflineValidation()
 
         let hasAccess = await manager.canAccessProFeatures()
         let status = await manager.userStatus
@@ -573,6 +574,28 @@ private final class RestorableEvidenceProbeCache: PurchaseCacheProtocol {
     }
     func hasLifetimeEntitlement() -> Bool { lifetimeEntitlement }
     func setLifetimeEntitlement(_ entitlement: Bool) { lifetimeEntitlement = entitlement }
+}
+
+@available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)
+private final class FailingWritePurchaseCache: PurchaseCacheProtocol {
+    func getLastValidPurchases() -> Set<String> { ["stub.stale"] }
+    func setLastValidPurchases(_ purchases: Set<String>) {}
+    func getLastValidationTime() -> Date? { nil }
+    func setLastValidationTime(_ date: Date?) {}
+    func getCachedUserStatus() -> UserSubscriptionStatus? { nil }
+    func setCachedUserStatus(_ status: UserSubscriptionStatus) {}
+    func getLastLoginRejectionTime() -> Date? { nil }
+    func setLastLoginRejectionTime(_ date: Date?) {}
+    func getLastForegroundCheckTime() -> Date? { nil }
+    func setLastForegroundCheckTime(_ date: Date?) {}
+    func clearAllCache() {}
+    func getOfflineProtectionStatus(maxGracePeriod _: TimeInterval) -> (isProtected: Bool, remainingTime: TimeInterval?) {
+        (false, nil)
+    }
+    func shouldValidateOnStartup() -> Bool { false }
+    func shouldCheckOnForeground() -> Bool { false }
+    func isInLoginCooldown() -> Bool { false }
+    func inferUserStatusFromPurchases() -> UserSubscriptionStatus { .newUser }
 }
 
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)

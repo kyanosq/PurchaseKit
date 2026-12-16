@@ -6,10 +6,13 @@ import StoreKit
 struct EntitlementTransaction {
     let productID: String
     let productType: Product.ProductType
+    var id: UInt64? = nil
+    var purchaseDate: Date? = nil
     var expirationDate: Date? = nil
     var revocationDate: Date? = nil
     var isUpgraded = false
     var isTrial = false
+    var ownershipType: Transaction.OwnershipType? = nil
     var transaction: Transaction? = nil
 }
 
@@ -17,10 +20,26 @@ struct EntitlementTransaction {
 extension VerificationResult where SignedType == Transaction {
     func mapEntitlement() -> Result<EntitlementTransaction, Error> {
         func fields(_ transaction: Transaction) -> EntitlementTransaction {
-            EntitlementTransaction(
-                productID: transaction.productID, productType: transaction.productType,
-                expirationDate: transaction.expirationDate, revocationDate: transaction.revocationDate,
-                isUpgraded: transaction.isUpgraded, isTrial: transaction.offerType == .introductory,
+            let isTrial: Bool
+            if #available(iOS 17.2, macOS 14.2, tvOS 17.2, watchOS 10.2, *) {
+                if let offer = transaction.offer {
+                    isTrial = offer.type == .introductory && offer.paymentMode == .freeTrial
+                } else {
+                    isTrial = false
+                }
+            } else {
+                isTrial = transaction.offerType == .introductory
+            }
+            return EntitlementTransaction(
+                productID: transaction.productID,
+                productType: transaction.productType,
+                id: transaction.id,
+                purchaseDate: transaction.purchaseDate,
+                expirationDate: transaction.expirationDate,
+                revocationDate: transaction.revocationDate,
+                isUpgraded: transaction.isUpgraded,
+                isTrial: isTrial,
+                ownershipType: transaction.ownershipType,
                 transaction: transaction
             )
         }

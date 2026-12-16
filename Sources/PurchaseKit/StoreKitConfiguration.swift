@@ -82,22 +82,26 @@ public struct StoreKitConfiguration {
     ) {
         let namespace = namespace.trimmingCharacters(in: .whitespacesAndNewlines)
         precondition(!namespace.isEmpty, "StoreKitConfiguration namespace must not be empty")
-        self.maxOfflineGracePeriod = maxOfflineGracePeriod
+        self.maxOfflineGracePeriod = Self.sanitizeNonNegative(maxOfflineGracePeriod)
         self.lastValidationKey = namespace + ".lastSuccessfulValidation"
         self.lastValidPurchasesKey = namespace + ".lastValidPurchases"
         self.offlineGracePeriodKey = namespace + ".offlineGracePeriod"
         self.cachedUserStatusKey = namespace + ".cachedUserStatus"
         self.subscriptionHistoryKey = namespace + ".subscriptionHistory"
         self.lifetimeEntitlementKey = namespace + ".lifetimeEntitlement"
-        self.loginCooldownPeriod = loginCooldownPeriod
+        self.loginCooldownPeriod = Self.sanitizeNonNegative(loginCooldownPeriod)
         self.lastLoginRejectionKey = namespace + ".lastLoginRejection"
-        self.foregroundCheckInterval = foregroundCheckInterval
+        self.foregroundCheckInterval = Self.sanitizeNonNegative(foregroundCheckInterval)
         self.lastForegroundCheckKey = namespace + ".lastForegroundCheck"
-        self.startupValidationInterval = startupValidationInterval
-        self.refundCheckDelay = refundCheckDelay
-        self.foregroundRefundCheckInterval = foregroundRefundCheckInterval
-        self.proAccessCacheInterval = proAccessCacheInterval
-        self.storeKitInitDelay = storeKitInitDelay
+        self.startupValidationInterval = Self.sanitizeNonNegative(startupValidationInterval)
+        self.refundCheckDelay = Self.sanitizeNonNegative(refundCheckDelay)
+        self.foregroundRefundCheckInterval = Self.sanitizeNonNegative(foregroundRefundCheckInterval)
+        self.proAccessCacheInterval = Self.sanitizeNonNegative(proAccessCacheInterval)
+        self.storeKitInitDelay = Self.sanitizeNonNegative(storeKitInitDelay)
+    }
+
+    private static func sanitizeNonNegative(_ value: TimeInterval) -> TimeInterval {
+        value.isFinite && value > 0 ? value : 0
     }
 
     // MARK: - Namespace Resolution

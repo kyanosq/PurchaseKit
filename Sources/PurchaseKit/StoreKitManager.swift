@@ -1,6 +1,5 @@
 import Foundation
 import StoreKit
-import Combine
 import os
 import Observation
 #if canImport(UIKit)
@@ -65,10 +64,13 @@ public final class StoreKitManager {
     
     // MARK: - Private Properties
     
+    @ObservationIgnored private var initTask: Task<Void, Never>?
     @ObservationIgnored private var updateListenerTask: Task<Void, Never>?
     @ObservationIgnored private var refundCheckTask: Task<Void, Never>?
     @ObservationIgnored private var foregroundObserver: NSObjectProtocol?
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var activeEntitlementRefresh: SharedEntitlementRefresh?
+    @ObservationIgnored private var productsLoadGeneration = 0
+    @ObservationIgnored private var activeEntitlementRecords: [String: EntitlementRecord] = [:]
     public private(set) var eligibleIntroductoryOfferProductIDs: Set<String> = []
     
     // MARK: - Service Dependencies
@@ -82,6 +84,63 @@ public final class StoreKitManager {
     // Invalidates suspended scans when another scan, delivery or reset supersedes them.
     private var entitlementRevision = 0
     private enum PersistenceError: Error { case writeFailed }
+
+    private struct EntitlementRecord {
+        let productID: String
+        let productType: Product.ProductType
+        let id: UInt64?
+        let purchaseDate: Date?
+        let expirationDate: Date?
+        let isTrial: Bool
+        let ownershipType: Transaction.OwnershipType?
+        let transaction: Transaction?
+    }
+
+    private final class SharedEntitlementRefresh {
+        var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+        var cancelledWaiters: Set<UUID> = []
+        var superseded = false
+        var completedResult: Result<Void, Error>?
+        var task: Task<Void, Never>?
+
+        func addWaiter(_ id: UUID, continuation: CheckedContinuation<Void, Error>) {
+            if let completedResult {
+                continuation.resume(with: completedResult)
+                return
+            }
+            if cancelledWaiters.remove(id) != nil {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            waiters[id] = continuation
+        }
+
+        func cancelWaiter(_ id: UUID) -> Bool {
+            if let continuation = waiters.removeValue(forKey: id) {
+                continuation.resume(throwing: CancellationError())
+            } else if completedResult == nil {
+                cancelledWaiters.insert(id)
+            }
+            return waiters.isEmpty
+        }
+
+        func finish(with result: Result<Void, Error>) {
+            guard completedResult == nil else { return }
+            completedResult = result
+            let pending = waiters
+            waiters.removeAll()
+            cancelledWaiters.removeAll()
+            for (_, continuation) in pending {
+                continuation.resume(with: result)
+            }
+        }
+    }
+
+    private static func clampedDelayNanoseconds(_ seconds: TimeInterval) -> UInt64 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        let maxSeconds = Double(UInt64.max / 1_000_000_000)
+        return UInt64(min(seconds, maxSeconds) * 1_000_000_000)
+    }
 
     // MARK: - Offline Purchase Protection
     
@@ -221,18 +280,27 @@ public final class StoreKitManager {
         restoreStateFromCache()
         updateListenerTask = listenForTransactions()
 
-        Task { @MainActor in
-            try await Task.sleep(nanoseconds: UInt64(config.storeKitInitDelay * 1_000_000_000))
+        let initDelayNanoseconds = Self.clampedDelayNanoseconds(config.storeKitInitDelay)
+        initTask = Task { @MainActor [weak self] in
+            if initDelayNanoseconds > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: initDelayNanoseconds)
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
             do {
-                try await loadProducts()
+                try await self.loadProducts()
+            } catch is CancellationError {
+                return
             } catch {
                 storeLog.error("Failed to load products during initialization: \(String(describing: error), privacy: .public)")
             }
-            await restoreEntitlementsSilently()
-            if self.purchaseCache.shouldValidateOnStartup() && !self.purchaseCache.isInLoginCooldown() {
-                await validatePurchasesWithFallback()
-            }
-            await optimizeCurrentOffer()
+            guard !Task.isCancelled else { return }
+            await self.restoreEntitlementsSilently()
+            guard !Task.isCancelled else { return }
+            await self.optimizeCurrentOffer()
         }
         
 #if canImport(UIKit)
@@ -289,7 +357,11 @@ public final class StoreKitManager {
             userStatus = hadHistory ? .expiredSubscriber : .newUser
             saveCachedUserStatus()
         } else {
-            userStatus = .newUser
+            let cachedStatus = purchaseCache.getCachedUserStatus()
+            let hadHistory = hadSubscriptionHistory()
+                || cachedStatus == .expiredSubscriber
+                || cachedStatus == .cancelledSubscriber
+            userStatus = hadHistory ? .expiredSubscriber : .newUser
         }
     }
 
@@ -310,7 +382,7 @@ public final class StoreKitManager {
     func clearLoginCooldown() { lastLoginRejectionTime = nil }
     
     private func shouldValidateOnStartup() -> Bool {
-        purchaseCache.shouldValidateOnStartup() && !purchaseCache.isInLoginCooldown()
+        purchaseCache.shouldValidateOnStartup()
     }
     
     /// 回到前台时重新解析权益。**不调用 `AppStore.sync()`**。
@@ -326,14 +398,11 @@ public final class StoreKitManager {
     /// `internal` 而非 `private`：观察者的注册在 `#if canImport(UIKit)` 之下，
     /// 而包的测试跑在 macOS 上——靠发通知来测会变成一条永远不执行的绿测试。
     func handleAppWillEnterForeground() async {
-        if purchaseCache.isInLoginCooldown() { return }
         guard purchaseCache.shouldCheckOnForeground() else { return }
         if let lastValidation = lastValidationTime {
-            let hours = Date().timeIntervalSince(lastValidation) / 3600
-            if hours < 6 { return }
+            let elapsed = Date().timeIntervalSince(lastValidation)
+            if elapsed >= 0 && elapsed < config.foregroundRefundCheckInterval { return }
         }
-        let cachedPurchases = purchaseCache.getLastValidPurchases().intersection(catalog.allProductIDs)
-        guard !cachedPurchases.isEmpty else { return }
         lastForegroundCheckTime = Date()
         await forceRefreshPurchases()
     }
@@ -352,6 +421,10 @@ public final class StoreKitManager {
     }
     
     deinit {
+        initTask?.cancel()
+        activeEntitlementRefresh?.task?.cancel()
+        activeEntitlementRefresh?.finish(with: .failure(CancellationError()))
+        productsLoadTask?.cancel()
         updateListenerTask?.cancel()
         refundCheckTask?.cancel()
         if let foregroundObserver {
@@ -360,50 +433,69 @@ public final class StoreKitManager {
     }
     
     // MARK: - Products loading
-    private var productsLoadTask: Task<[Product], Error>?
+    @ObservationIgnored private var productsLoadTask: Task<[Product], Error>?
 
     private func loadProducts(forceRefresh: Bool = false) async throws {
         if !forceRefresh && !products.isEmpty { return }
 
         if forceRefresh {
+            productsLoadGeneration += 1
             productsLoadTask?.cancel()
             productsLoadTask = nil
         }
 
         if let task = productsLoadTask {
+            let generation = productsLoadGeneration
             do {
                 let fetched = try await task.value
-                try await applyLoadedProducts(fetched)
+                try await applyLoadedProducts(fetched, generation: generation)
                 return
             } catch {
-                productsLoadTask = nil
+                if generation == productsLoadGeneration {
+                    productsLoadTask = nil
+                }
                 if error is PurchaseCatalogError { throw StoreError.productNotFound }
                 throw error
             }
         }
 
+        productsLoadGeneration += 1
+        let generation = productsLoadGeneration
         let ids = Set(catalog.allProductIDs)
+        let service = storeKitService
         let task = Task<[Product], Error> {
-            try await storeKitService.fetchProducts(for: ids)
+            try await service.fetchProducts(for: ids)
         }
         productsLoadTask = task
 
         do {
             let fetched = try await task.value
-            try await applyLoadedProducts(fetched)
+            try await applyLoadedProducts(fetched, generation: generation)
         } catch {
-            productsLoadTask = nil
+            if generation == productsLoadGeneration {
+                productsLoadTask = nil
+            }
             if error is PurchaseCatalogError { throw StoreError.productNotFound }
             throw error
         }
     }
 
-    private func applyLoadedProducts(_ loadedProducts: [Product]) async throws {
-        defer { productsLoadTask = nil }
+    private func applyLoadedProducts(_ loadedProducts: [Product], generation: Int) async throws {
+        guard generation == productsLoadGeneration else { throw CancellationError() }
+        defer {
+            if generation == productsLoadGeneration {
+                productsLoadTask = nil
+            }
+        }
         products = loadedProducts
         let availableIDs = Set(loadedProducts.map { $0.id })
         availableSubscriptions = try catalog.availableSubscriptions(in: availableIDs)
         availableLifetimePurchases = try catalog.availableLifetimePurchases(in: availableIDs)
+        let revision = entitlementRevision
+        await updateSubscriptionGroupStatus()
+        if !Task.isCancelled && revision == entitlementRevision {
+            calculateUserStatusFromPurchases()
+        }
         await loadOfferEligibility()
         await loadPromotionalOffers()
     }
@@ -450,13 +542,23 @@ public final class StoreKitManager {
     ) async throws {
         let entitlement = try result.get()
         guard supports(entitlement) else { throw StoreError.productNotFound }
-        try applyEntitlements([entitlement], complete: false, currentSnapshot: false)
+        let revocationApplied = try applyEntitlements([entitlement], complete: false, currentSnapshot: false)
         await finish()
-        if let revoked = entitlement.revocationDate {
+        if revocationApplied, let revoked = entitlement.revocationDate {
             NotificationCenter.default.post(name: .purchaseRefunded, object: self, userInfo: [
                 "productID": entitlement.productID, "revocationDate": revoked,
                 "revocationReason": entitlement.transaction?.revocationReason?.rawValue ?? "unknown"
             ])
+        }
+        if !products.isEmpty && !Task.isCancelled {
+            let revision = entitlementRevision
+            await updateSubscriptionGroupStatus()
+            if !Task.isCancelled && revision == entitlementRevision {
+                calculateUserStatusFromPurchases()
+            }
+            if !Task.isCancelled {
+                await optimizeCurrentOffer()
+            }
         }
     }
 
@@ -511,7 +613,14 @@ public final class StoreKitManager {
                 }
                 self.eligibleWinBackOfferIDs = winBackIDs
             }
-            guard !verifiedStatuses.isEmpty else { return }
+            guard !verifiedStatuses.isEmpty else {
+                self.renewalInfoVerified = false
+                self.entitlementWillAutoRenew = true
+                if !self.entitlementHasActiveSubscription && self.subscriptionGroupStatus != .revoked {
+                    self.subscriptionGroupStatus = .expired
+                }
+                return
+            }
             let prioritized = verifiedStatuses.max { lhs, rhs in
                 renewalStatePriority(mapRenewalState(lhs.state)) < renewalStatePriority(mapRenewalState(rhs.state))
             }
@@ -564,9 +673,75 @@ public final class StoreKitManager {
         }
     }
     
-    private func updateUserPurchases() async throws {
-        if isInLoginCooldown { throw StoreError.userCancelled }
-        try await refreshEntitlements(from: storeKitService.currentEntitlements().map { $0.mapEntitlement() })
+    private func updateUserPurchases(forceRestart: Bool = false) async throws {
+        var shouldForceRestart = forceRestart
+        while true {
+            try Task.checkCancellation()
+            if shouldForceRestart, let existing = activeEntitlementRefresh {
+                shouldForceRestart = false
+                existing.superseded = true
+                existing.task?.cancel()
+                activeEntitlementRefresh = nil
+                existing.finish(with: .failure(CancellationError()))
+            }
+
+            let refresh: SharedEntitlementRefresh
+            if let existing = activeEntitlementRefresh, !existing.superseded {
+                refresh = existing
+            } else {
+                let created = SharedEntitlementRefresh()
+                let stream = storeKitService.currentEntitlements().map { $0.mapEntitlement() }
+                created.task = Task { @MainActor [weak self, weak created] in
+                    guard let self else {
+                        created?.finish(with: .failure(CancellationError()))
+                        return
+                    }
+                    let result: Result<Void, Error>
+                    do {
+                        try await self.refreshEntitlements(from: stream)
+                        result = .success(())
+                    } catch {
+                        result = .failure(error)
+                    }
+                    if let created {
+                        if self.activeEntitlementRefresh === created {
+                            self.activeEntitlementRefresh = nil
+                        }
+                        created.finish(with: result)
+                    }
+                }
+                activeEntitlementRefresh = created
+                refresh = created
+            }
+
+            let waiterID = UUID()
+            do {
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { continuation in
+                        refresh.addWaiter(waiterID, continuation: continuation)
+                    }
+                } onCancel: {
+                    Task { @MainActor [weak self, weak refresh] in
+                        guard let self, let refresh else { return }
+                        if refresh.cancelWaiter(waiterID) {
+                            refresh.task?.cancel()
+                            if self.activeEntitlementRefresh === refresh {
+                                self.activeEntitlementRefresh = nil
+                            }
+                        }
+                    }
+                }
+                return
+            } catch is CancellationError {
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                if refresh.superseded {
+                    continue
+                }
+                throw CancellationError()
+            }
+        }
     }
 
     func refreshEntitlements<S: AsyncSequence>(from stream: S) async throws
@@ -585,7 +760,7 @@ public final class StoreKitManager {
         }
         try Task.checkCancellation()
         guard revision == entitlementRevision else { throw CancellationError() }
-        try applyEntitlements(verified, complete: complete, currentSnapshot: true)
+        _ = try applyEntitlements(verified, complete: complete, currentSnapshot: true)
         // A partial result may add verified rights, but cannot prove other rights absent.
         if !complete { throw StoreError.failedVerification }
     }
@@ -598,96 +773,237 @@ public final class StoreKitManager {
         }
     }
 
+    private static func isNegativeEntitlement(
+        _ item: EntitlementTransaction,
+        currentSnapshot: Bool,
+        now: Date
+    ) -> Bool {
+        let expired = item.expirationDate.map { $0 <= now } ?? false
+        return item.revocationDate != nil || item.isUpgraded || (!currentSnapshot && expired)
+    }
+
+    private static func isStrictlyOlder(
+        _ candidate: EntitlementTransaction,
+        than existing: EntitlementRecord
+    ) -> Bool {
+        if let cid = candidate.id, let eid = existing.id, cid == eid {
+            return false
+        }
+        if let cp = candidate.purchaseDate, let ep = existing.purchaseDate, cp != ep {
+            return cp < ep
+        }
+        if let ce = candidate.expirationDate, let ee = existing.expirationDate, ce != ee {
+            return ce < ee
+        }
+        if let cid = candidate.id, let eid = existing.id, cid != eid {
+            return cid < eid
+        }
+        return false
+    }
+
+    private static func batchOrderPrecedes(
+        _ lhs: EntitlementTransaction,
+        _ rhs: EntitlementTransaction,
+        currentSnapshot: Bool,
+        now: Date
+    ) -> Bool {
+        if let lp = lhs.purchaseDate, let rp = rhs.purchaseDate, lp != rp {
+            return lp < rp
+        }
+        if let le = lhs.expirationDate, let re = rhs.expirationDate, le != re {
+            return le < re
+        }
+        if let lid = lhs.id, let rid = rhs.id, lid != rid {
+            return lid < rid
+        }
+        func tieRank(_ item: EntitlementTransaction) -> Int {
+            if item.revocationDate != nil { return 2 }
+            if isNegativeEntitlement(item, currentSnapshot: currentSnapshot, now: now) { return 0 }
+            return 1
+        }
+        return tieRank(lhs) < tieRank(rhs)
+    }
+
+    private static func recordPrecedes(_ lhs: EntitlementRecord, _ rhs: EntitlementRecord) -> Bool {
+        if let le = lhs.expirationDate, let re = rhs.expirationDate, le != re {
+            return le < re
+        }
+        if let lp = lhs.purchaseDate, let rp = rhs.purchaseDate, lp != rp {
+            return lp < rp
+        }
+        if let lid = lhs.id, let rid = rhs.id, lid != rid {
+            return lid < rid
+        }
+        return lhs.productID < rhs.productID
+    }
+
+    @discardableResult
     private func applyEntitlements(
         _ items: [EntitlementTransaction], complete: Bool, currentSnapshot: Bool
-    ) throws {
+    ) throws -> Bool {
         entitlementRevision += 1
+        let now = Date()
+        let hadPreviousSubscription = entitlementHasActiveSubscription
         var purchased = complete ? [] : purchasedProductIDs.intersection(catalog.allProductIDs)
-        var active = complete ? nil : activeTransaction
-        var trial = complete ? false : entitlementIsTrial
+        var records = complete ? [:] : activeEntitlementRecords.filter { catalog.allProductIDs.contains($0.key) }
         var verifiedSubscriptionIDs = !complete && entitlementHasActiveSubscription
             ? purchasedProductIDs.intersection(catalog.subscriptionIDs.values) : []
         var revokedSubscription = false
+        var appliedRevocation = false
+
+        var groupedByProduct: [String: [EntitlementTransaction]] = [:]
         for item in items where supports(item) {
-            let expired = item.expirationDate.map { $0 <= Date() } ?? false
-            if item.revocationDate != nil || item.isUpgraded || (!currentSnapshot && expired) {
-                purchased.remove(item.productID)
-                if item.productType == .autoRenewable {
-                    verifiedSubscriptionIDs.remove(item.productID)
-                    if active?.productID == item.productID { active = nil }
-                    revokedSubscription = revokedSubscription || item.revocationDate != nil
-                }
-                continue
+            groupedByProduct[item.productID, default: []].append(item)
+        }
+
+        for productID in groupedByProduct.keys.sorted() {
+            let sortedItems = groupedByProduct[productID]!.sorted {
+                Self.batchOrderPrecedes($0, $1, currentSnapshot: currentSnapshot, now: now)
             }
-            purchased.insert(item.productID)
-            if item.productType == .autoRenewable {
-                verifiedSubscriptionIDs.insert(item.productID)
-                trial = item.isTrial
-                active = expired ? nil : item.transaction
-                purchaseCache.recordSubscriptionHistory([item.productID])
+            for item in sortedItems {
+                let isNegative = Self.isNegativeEntitlement(item, currentSnapshot: currentSnapshot, now: now)
+                if let existing = records[productID], Self.isStrictlyOlder(item, than: existing) {
+                    // 严格早于当前活跃记录的迟到旧交易（过期、被升级或旧退款）不得覆盖/撤销当前活跃权益。
+                    continue
+                }
+                if isNegative {
+                    purchased.remove(productID)
+                    records.removeValue(forKey: productID)
+                    if item.revocationDate != nil {
+                        appliedRevocation = true
+                    }
+                    if item.productType == .autoRenewable {
+                        verifiedSubscriptionIDs.remove(productID)
+                        revokedSubscription = revokedSubscription || item.revocationDate != nil
+                    }
+                    continue
+                }
+                purchased.insert(productID)
+                let expired = item.expirationDate.map { $0 <= now } ?? false
+                records[productID] = EntitlementRecord(
+                    productID: productID,
+                    productType: item.productType,
+                    id: item.id,
+                    purchaseDate: item.purchaseDate,
+                    expirationDate: item.expirationDate,
+                    isTrial: item.isTrial,
+                    ownershipType: item.ownershipType,
+                    transaction: (item.productType == .autoRenewable && expired) ? nil : item.transaction
+                )
+                if item.productType == .autoRenewable {
+                    verifiedSubscriptionIDs.insert(productID)
+                    purchaseCache.recordSubscriptionHistory([productID])
+                }
             }
         }
+
+        let activeSubscriptionRecords = records.values.filter {
+            $0.productType == .autoRenewable && verifiedSubscriptionIDs.contains($0.productID)
+        }
+        let bestSubscriptionRecord = activeSubscriptionRecords.max { Self.recordPrecedes($0, $1) }
         let hasSubscription = !verifiedSubscriptionIDs.isEmpty
-        if !hasSubscription { trial = false }
+        let active: Transaction? = bestSubscriptionRecord?.transaction
+            ?? activeSubscriptionRecords.compactMap(\.transaction).last
+        let trial: Bool
+        if hasSubscription {
+            if let best = bestSubscriptionRecord {
+                trial = best.isTrial
+            } else {
+                trial = activeSubscriptionRecords.contains(where: \.isTrial)
+            }
+        } else {
+            trial = false
+        }
+
         // Persist before acknowledging delivery. A failed cache must leave the transaction retryable.
         purchaseCache.setLastValidPurchases(purchased)
         let lifetime = !lifetimePurchases(from: purchased).isEmpty
         purchaseCache.setLifetimeEntitlement(lifetime)
-        let persisted = purchaseCache.getLastValidPurchases() == purchased
-            && (lifetime || !purchaseCache.hasLifetimeEntitlement())
+        let lifetimePersisted: Bool
+        if purchaseCache is PurchaseCache {
+            lifetimePersisted = purchaseCache.hasLifetimeEntitlement() == lifetime
+        } else {
+            lifetimePersisted = lifetime || !purchaseCache.hasLifetimeEntitlement()
+        }
+        let persisted = purchaseCache.getLastValidPurchases() == purchased && lifetimePersisted
         if persisted && (complete || (!currentSnapshot && hasSubscription)) { lastValidationTime = Date() }
         purchasedProductIDs = purchased
+        activeEntitlementRecords = records
         activeTransaction = active
         entitlementHasActiveSubscription = hasSubscription
         entitlementIsTrial = trial
+        if hasSubscription && !hadPreviousSubscription {
+            renewalInfoVerified = false
+            entitlementWillAutoRenew = true
+        }
         if hasSubscription {
             // currentEntitlements also includes subscriptions in billing grace; no product fetch is needed to grant.
             subscriptionGroupStatus = .subscribed
         } else if revokedSubscription {
             subscriptionGroupStatus = .revoked
+            renewalInfoVerified = false
+            entitlementWillAutoRenew = true
         } else if complete {
             subscriptionGroupStatus = .expired
+            renewalInfoVerified = false
+            entitlementWillAutoRenew = true
         }
         calculateUserStatusFromPurchases()
         guard persisted else { throw PersistenceError.writeFailed }
+        return appliedRevocation
     }
 
-    private func handleOfflineValidation() async {
+    func handleOfflineValidation() async {
         guard !Task.isCancelled else { return }
         entitlementRevision += 1
         entitlementHasActiveSubscription = false
         entitlementIsTrial = false
         activeTransaction = nil
-        do {
-            let cachedPurchases = purchaseCache.getLastValidPurchases().intersection(catalog.allProductIDs)
-            let cachedLifetimePurchases = lifetimePurchases(from: cachedPurchases)
-            let cachedStatus = purchaseCache.getCachedUserStatus()
-            let hadPurchaseHistory = !cachedPurchases.isEmpty || (cachedStatus != nil && cachedStatus != .newUser)
-            let protection = purchaseCache.getOfflineProtectionStatus(maxGracePeriod: config.maxOfflineGracePeriod)
-            if protection.isProtected {
-                self.purchasedProductIDs = cachedPurchases
-                if !cachedLifetimePurchases.isEmpty {
-                    self.userStatus = .activeSubscriber
-                } else if let cachedStatus {
-                    self.userStatus = cachedStatus
-                } else {
-                    self.userStatus = purchaseCache.inferUserStatusFromPurchases()
-                }
-                self.saveCachedUserStatus()
-            } else if !cachedLifetimePurchases.isEmpty {
-                self.purchasedProductIDs = cachedLifetimePurchases
-                purchaseCache.setLastValidPurchases(cachedLifetimePurchases)
+        activeEntitlementRecords.removeAll()
+
+        let cachedPurchases = purchaseCache.getLastValidPurchases().intersection(catalog.allProductIDs)
+        let cachedLifetimePurchases = lifetimePurchases(from: cachedPurchases)
+        seedDurableEvidence(from: cachedPurchases)
+
+        let hasDurableLifetimeFlag = purchaseCache.hasLifetimeEntitlement()
+        let cachedStatus = purchaseCache.getCachedUserStatus()
+        let hadPurchaseHistory = hadSubscriptionHistory()
+            || !cachedPurchases.isEmpty
+            || (cachedStatus != nil && cachedStatus != .newUser)
+        let protection = purchaseCache.getOfflineProtectionStatus(maxGracePeriod: config.maxOfflineGracePeriod)
+
+        if hasDurableLifetimeFlag || !cachedLifetimePurchases.isEmpty {
+            let lifetimeIDs = cachedLifetimePurchases.isEmpty ? lifetimeProductIDSet : cachedLifetimePurchases
+            let restored = (protection.isProtected && subscriptionGroupStatus != .revoked)
+                ? cachedPurchases.union(lifetimeIDs)
+                : lifetimeIDs
+            self.purchasedProductIDs = restored
+            purchaseCache.setLastValidPurchases(restored)
+            purchaseCache.setLifetimeEntitlement(true)
+            if !protection.isProtected {
                 self.lastValidationTime = nil
-                self.userStatus = .activeSubscriber
-                self.saveCachedUserStatus()
-            } else {
-                self.purchasedProductIDs = []
-                purchaseCache.setLastValidPurchases([])
-                self.lastValidationTime = nil
-                // 无购买历史的用户在离线/校验失败时应保持 newUser，避免误判为过期用户。
-                self.userStatus = hadPurchaseHistory ? .expiredSubscriber : .newUser
-                self.saveCachedUserStatus()
             }
+            self.userStatus = .activeSubscriber
+            self.saveCachedUserStatus()
+        } else if subscriptionGroupStatus == .revoked {
+            purchaseCache.clearVolatileCache()
+            self.purchasedProductIDs = []
+            self.userStatus = hadPurchaseHistory ? .expiredSubscriber : .newUser
+            self.saveCachedUserStatus()
+        } else if protection.isProtected && !cachedPurchases.isEmpty {
+            self.purchasedProductIDs = cachedPurchases
+            if let cachedStatus {
+                self.userStatus = cachedStatus
+            } else {
+                self.userStatus = purchaseCache.inferUserStatusFromPurchases()
+            }
+            self.saveCachedUserStatus()
+        } else {
+            purchaseCache.clearVolatileCache()
+            self.purchasedProductIDs = []
+            // 无购买历史的用户在离线/校验失败时应保持 newUser，避免误判为过期用户。
+            self.userStatus = hadPurchaseHistory ? .expiredSubscriber : .newUser
+            self.saveCachedUserStatus()
         }
     }
     
@@ -706,13 +1022,14 @@ public final class StoreKitManager {
         await updateOfferEligibility()
         switch userStatus {
         case .newUser:
-            if await canReceiveIntroductoryOffer(), let freeTrial = OfferStrategy.newUserFreeTrial(from: self) {
-                return .eligible(.introductory(freeTrial))
-            } else if let firstMonthOffer = OfferStrategy.newUserFirstMonth(from: self) {
-                return .eligible(.introductory(firstMonthOffer))
-            } else {
-                return .ineligible
+            if await canReceiveIntroductoryOffer() {
+                if let freeTrial = OfferStrategy.newUserFreeTrial(from: self) {
+                    return .eligible(.introductory(freeTrial))
+                } else if let firstMonthOffer = OfferStrategy.newUserFirstMonth(from: self) {
+                    return .eligible(.introductory(firstMonthOffer))
+                }
             }
+            return .ineligible
         case .expiredSubscriber, .cancelledSubscriber:
             if await canReceivePromotionalOffer(), let winBack = OfferStrategy.winBackOffer(from: self) {
                 return .eligible(.promotional(winBack))
@@ -785,7 +1102,17 @@ public final class StoreKitManager {
         clearLoginCooldown()
         let product = try await fetchProduct(for: type)
         // 显式请求促销优惠但无法签名时，purchaseOptions 会抛出 .offerNotAvailable，购买直接失败而不走原价。
-        let purchaseOptions = try await purchaseOptions(for: product, type: type, offer: offerOverride ?? currentOffer)
+        // 若调用方未显式传 offerOverride，则不将属于其他计划或已缺签名者的隐式 currentOffer 泄漏到本次购买。
+        let effectiveOffer: OfferType
+        if let offerOverride {
+            effectiveOffer = offerOverride
+        } else if case .promotional(let promo) = currentOffer,
+                  promotionalOfferSigner == nil || promotionalStoreOffer(for: product, promotionalOffer: promo) == nil {
+            effectiveOffer = .none
+        } else {
+            effectiveOffer = currentOffer
+        }
+        let purchaseOptions = try await purchaseOptions(for: product, type: type, offer: effectiveOffer)
         let result: Product.PurchaseResult
         result = try await storeKitService.purchase(product, options: purchaseOptions)
         try await handlePurchaseResult(result)
@@ -836,7 +1163,7 @@ public final class StoreKitManager {
         clearLoginCooldown()
         do {
             try await storeKitService.sync()
-            try await updateUserPurchases()
+            try await updateUserPurchases(forceRestart: true)
         } catch {
             throw normalizeStoreError(error)
         }
@@ -868,6 +1195,9 @@ public final class StoreKitManager {
 
     public func setPromotionalOfferSigner(_ signer: PromotionalOfferSigning?) {
         promotionalOfferSigner = signer
+        if signer == nil, case .promotional = currentOffer {
+            currentOffer = .none
+        }
     }
 
     public func getOfflineProtectionStatus() -> (isProtected: Bool, remainingTime: TimeInterval?) {
@@ -878,8 +1208,14 @@ public final class StoreKitManager {
     /// 不派发新任务，确保调用返回后状态立即一致。
     public func clearOfflineCache() {
         entitlementRevision += 1
+        if let activeRefresh = activeEntitlementRefresh {
+            activeRefresh.task?.cancel()
+            activeEntitlementRefresh = nil
+            activeRefresh.finish(with: .failure(CancellationError()))
+        }
         purchaseCache.clearAllCache()
         purchasedProductIDs = []
+        activeEntitlementRecords.removeAll()
         userStatus = .newUser
         activeTransaction = nil
         currentOffer = .none
@@ -890,23 +1226,28 @@ public final class StoreKitManager {
         renewalInfoVerified = false
         eligiblePromotionalOffers = []
         eligibleIntroductoryOfferProductIDs = []
+        eligibleWinBackOfferIDs = []
     }
 
     public func startPeriodicRefundCheck() {
         refundCheckTask?.cancel()
         // 把依赖 self 的值先拷贝为局部量，任务体只在 sleep 之后再 guard self，
         // 这样任务在挂起期间不会强持有 manager。
-        let delayNanoseconds = UInt64(config.refundCheckDelay * 1_000_000_000)
+        let delayNanoseconds = Self.clampedDelayNanoseconds(config.refundCheckDelay)
         let cache = purchaseCache
         refundCheckTask = Task { [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: delayNanoseconds)
-            } catch {
-                return
+            if delayNanoseconds > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: delayNanoseconds)
+                } catch {
+                    return
+                }
             }
             if Task.isCancelled { return }
             guard let self else { return }
-            if !cache.getLastValidPurchases().isEmpty { await self.handleAppWillEnterForeground() }
+            if !cache.getLastValidPurchases().isEmpty || cache.hasLifetimeEntitlement() {
+                await self.handleAppWillEnterForeground()
+            }
         }
     }
     
@@ -918,23 +1259,17 @@ public final class StoreKitManager {
     public func presentOfferCodeRedemption(in windowScene: UIWindowScene) async throws {
         do {
             try await AppStore.presentOfferCodeRedeemSheet(in: windowScene)
+            await restoreEntitlementsSilently()
         } catch {
-            if let storeKitError = error as? StoreError {
-                switch storeKitError {
-                case .userCancelled: throw StoreError.userCancelled
-                case .networkError: throw StoreError.networkError
-                default: throw StoreError.unknown
-                }
-            } else if (error as NSError).domain == NSURLErrorDomain {
-                throw StoreError.networkError
-            } else {
-                throw StoreError.unknown
-            }
+            throw normalizeStoreError(error)
         }
     }
 #endif
     
     public func checkFamilySharingStatus() async -> Bool {
+        if activeEntitlementRecords.values.contains(where: { $0.ownershipType == .familyShared }) {
+            return true
+        }
         guard let transaction = activeTransaction else { return false }
         return transaction.ownershipType == .familyShared
     }
@@ -943,9 +1278,14 @@ public final class StoreKitManager {
         guard let product = products.first(where: { $0.type == .autoRenewable }), let subscription = product.subscription else { return nil }
         do {
             let statuses = try await subscription.status
-            return statuses.first
+            let verifiedStatuses = statuses.filter {
+                if case .verified = $0.transaction, case .verified = $0.renewalInfo { return true }
+                return false
+            }
+            return verifiedStatuses.max { lhs, rhs in
+                renewalStatePriority(mapRenewalState(lhs.state)) < renewalStatePriority(mapRenewalState(rhs.state))
+            }
         } catch {
-            _ = handleStoreKitError(error)
             storeLog.error("Failed to read subscription status: \(String(describing: error), privacy: .public)")
             return nil
         }
@@ -957,7 +1297,6 @@ public final class StoreKitManager {
             let renewalInfo = try checkVerified(status.renewalInfo)
             return renewalInfo.willAutoRenew
         } catch {
-            _ = handleStoreKitError(error)
             storeLog.error("Failed to verify renewal info: \(String(describing: error), privacy: .public)")
             return false
         }
@@ -1074,7 +1413,9 @@ public final class StoreKitManager {
         return formatCurrency(amount)
     }
     
-    public func hasValidSubscription() -> Bool { userStatus == .activeSubscriber || userStatus == .trialUser }
+    public func hasValidSubscription() -> Bool {
+        userStatus == .activeSubscriber || userStatus == .trialUser || userStatus == .cancelledSubscriber
+    }
     
     public func proAccessState() -> ProAccessState {
         _ = entitlementRevision // Track cache-backed changes through Observation as well.
@@ -1103,7 +1444,7 @@ public final class StoreKitManager {
     /// 持有持久终身买断标记，或当前访问状态已授权（活跃订阅 / 终身 / 离线宽限）。
     /// 这是 UI 无关的结构化权益查询：宿主据此决定是否提示「联网后恢复」，而非营销文案。
     public var hasLocalRestorableEntitlementEvidence: Bool {
-        if !purchaseCache.getLastValidPurchases().isEmpty { return true }
+        if !purchaseCache.getLastValidPurchases().intersection(catalog.allProductIDs).isEmpty { return true }
         if purchaseCache.hasLifetimeEntitlement() { return true }
         return canAccessProFeatures()
     }

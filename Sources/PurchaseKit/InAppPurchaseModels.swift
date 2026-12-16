@@ -210,15 +210,15 @@ public struct OfferStrategy {
         guard let originalProduct = storeManager.products.first(where: { product in
             product.subscription?.promotionalOffers.contains { $0.id == offer.id } ?? false
         }) else {
-            return 10
+            return 0
         }
         let originalPrice = originalProduct.price
         let offerPriceDecimal = offer.price
-        if originalPrice > 0 {
-            let discountDecimal = (originalPrice - offerPriceDecimal) / originalPrice * 100
-            return max(1, min(99, Int(truncating: discountDecimal as NSDecimalNumber)))
+        guard originalPrice > 0, offerPriceDecimal < originalPrice else {
+            return 0
         }
-        return 10
+        let discountDecimal = (originalPrice - offerPriceDecimal) / originalPrice * 100
+        return max(0, min(99, Int(truncating: discountDecimal as NSDecimalNumber)))
     }
 
     @MainActor public static func createOfferCode(code: String, discount: Int, type: OfferCode.OfferCodeType, partner: String?) -> OfferCode {
